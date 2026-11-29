@@ -1,0 +1,99 @@
+name: Build & Release (Windows & Linux x64)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Build & Runtime Dependencies
+        run: python -m pip install --upgrade pip setuptools numpy pillow
+
+      - name: Build C Extension (MSVC OpenMP)
+        run: python setup.py build_ext --inplace
+
+      - name: Run Automated Self-Test
+        run: python tests/ci_selftest.py
+
+      - name: Package Windows Release Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist_pkg -Force | Out-Null
+          Copy-Item smart_dither.py, smartdither_c*.pyd, LICENSE, README.md, CHANGELOG.md dist_pkg/
+          Compress-Archive -Path dist_pkg/* -DestinationPath smart-dither-win64-py312.zip -Force
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: smart-dither-win64
+          path: smart-dither-win64-py312.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Build & Runtime Dependencies
+        run: python3 -m pip install --upgrade pip setuptools numpy pillow
+
+      - name: Build C Extension (GCC OpenMP)
+        run: python3 setup.py build_ext --inplace
+
+      - name: Run Automated Self-Test
+        run: python3 tests/ci_selftest.py
+
+      - name: Package Linux Tarball
+        run: |
+          mkdir -p dist_pkg
+          cp smart_dither.py smartdither_c*.so LICENSE README.md CHANGELOG.md dist_pkg/
+          tar -czf smart-dither-linux-x64-py312.tar.gz -C dist_pkg .
+
+      - name: Upload Linux Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: smart-dither-linux-x64
+          path: smart-dither-linux-x64-py312.tar.gz
+
+  release:
+    needs: [ build-windows, build-linux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Release Assets
+        uses: actions/download-artifact@v6
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" release_assets/* --repo "$REPO" --title "smart-dither $TAG" --generate-notes
+          fi
