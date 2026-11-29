@@ -26,7 +26,7 @@ def main():
             ("a4", dict(method="structure_aware", fit_a4=True)),
         ]:
             packed, w, h, dpi, backend, _, _ = sd.dither_image_to_packed(p_gray, **kw)
-            assert "C-Kern" in backend, f"Expected C-Kern for {label}, got {backend}"
+            assert "C-Pipeline" in backend, f"Expected C-Pipeline for {label}, got {backend}"
             assert packed.shape == (h, (w + 7) // 8), f"Bad packed shape for {label}"
 
         # 2) 1-Bit Fast-Path (0-bit diff guarantee)
