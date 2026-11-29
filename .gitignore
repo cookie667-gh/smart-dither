@@ -1,0 +1,50 @@
+# Python & C build artifacts
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+*.pyd
+*.so
+*.dll
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+
+# Local test data, benchmarks & outputs
+*.bak
+*.csv
+*.jb2
+*.jbig2
+*.jxl
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.bmp
+Corpus*/
+corpus_ext/
+bench_corpus100.py
+build_corpus100_gray.py
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local tools, binaries & scratch files
+*.exe
+*.svg
+*.docx
+*.txt
+*.ps1
+ScanTailor*/
+build_corpus*.py
+doc_preprocess.py
+testdokument.py
+
