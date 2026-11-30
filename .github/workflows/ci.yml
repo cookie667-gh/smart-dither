@@ -1,99 +1,140 @@
-name: Build & Release (Windows & Linux x64)
+name: CI & Release (C++20)
 
 on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
   pull_request:
-
-permissions:
-  contents: write
+    branches: [ main ]
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: win64
+            exe: build/Release/smart-dither.exe
+            dll: build/Release/smartdither_core.dll
+          - os: ubuntu-latest
+            name: linux-x64
+            exe: build/smart-dither
+            dll: build/libsmartdither_core.so
+
+    runs-on: ${{ matrix.os }}
+
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Configure CMake (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -B build -A x64
+
+      - name: Build Release (Windows /MT)
+        if: runner.os == 'Windows'
+        run: cmake --build build --config Release
+
+      - name: Configure & Build Release (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Setup Python for CLI & Core Self-Test
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Install Build & Runtime Dependencies
-        run: python -m pip install --upgrade pip setuptools numpy pillow
+      - name: Install Pillow & NumPy
+        run: pip install pillow numpy
 
-      - name: Build C Extension (MSVC OpenMP)
-        run: python setup.py build_ext --inplace
+      - name: Run C++20 CLI Self-Test (PNG, Multi-Page TIFF, Folder Input)
+        shell: bash
+        run: |
+          python - << 'EOF'
+          import os, subprocess, tempfile, numpy as np
+          from PIL import Image
 
-      - name: Run Automated Self-Test
-        run: python tests/ci_selftest.py
+          exe = "${{ matrix.exe }}"
+          assert os.path.isfile(exe), f"Missing binary: {exe}"
 
-      - name: Package Windows Release Zip
+          with tempfile.TemporaryDirectory() as td:
+              grad = np.tile(np.linspace(10, 245, 400, dtype=np.uint8), (500, 1))
+              in_png = os.path.join(td, "grad.png")
+              out_png = os.path.join(td, "grad_out.png")
+              Image.fromarray(grad).save(in_png, dpi=(300, 300))
+              subprocess.run([exe, in_png, out_png, "--sa", "--hq", "--clean-edges", "--profile"], check=True)
+              im = Image.open(out_png)
+              assert im.mode == "1" and im.size == (400, 500), f"Unexpected PNG output: {im.mode}, {im.size}"
+
+              p1 = Image.fromarray(((np.indices((300, 200))[1] % 16) < 8)).convert("1")
+              p2 = Image.fromarray(grad[:300, :200])
+              p3 = Image.fromarray(np.dstack([grad[:300, :200]] * 3))
+              mp_tif = os.path.join(td, "mp.tif")
+              p1.save(mp_tif, save_all=True, append_images=[p2, p3], compression="tiff_lzw", dpi=(300, 300))
+              subprocess.run([exe, mp_tif, "--sa"], check=True)
+              for idx in (1, 2, 3):
+                  assert os.path.isfile(os.path.join(td, f"mp_p{idx:03d}_sa.png"))
+
+              def_tif = os.path.join(td, "deflate.tif")
+              out_pbm = os.path.join(td, "deflate.pbm")
+              p2.save(def_tif, compression="tiff_adobe_deflate", dpi=(300, 300))
+              subprocess.run([exe, def_tif, out_pbm, "--sa"], check=True)
+              assert os.path.isfile(out_pbm) and os.path.getsize(out_pbm) > 100
+
+              fdir = os.path.join(td, "scans")
+              os.makedirs(fdir)
+              Image.fromarray(grad[:200, :200]).save(os.path.join(fdir, "page2.png"))
+              Image.fromarray(grad[:200, :200]).save(os.path.join(fdir, "page10.png"))
+              subprocess.run([exe, fdir, "--sa"], check=True)
+              assert os.path.isfile(os.path.join(fdir, "page2_sa.png"))
+              assert os.path.isfile(os.path.join(fdir, "page10_sa.png"))
+
+          print("ALL C++20 CLI SELFTESTS PASSED!")
+          EOF
+
+      - name: Package Windows Release Artifact
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist_pkg -Force | Out-Null
-          Copy-Item smart_dither.py, smartdither_c*.pyd, LICENSE, README.md, CHANGELOG.md dist_pkg/
-          Compress-Archive -Path dist_pkg/* -DestinationPath smart-dither-win64-py312.zip -Force
+          New-Item -ItemType Directory -Force dist\smart-dither-win64 | Out-Null
+          Copy-Item build\Release\smart-dither.exe, build\Release\smartdither_core.dll, include\smartdither_c_api.h, README.md, LICENSE dist\smart-dither-win64\
+          Compress-Archive -Path dist\smart-dither-win64\* -DestinationPath smart-dither-win64.zip -Force
 
-      - name: Upload Windows Artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: smart-dither-win64
-          path: smart-dither-win64-py312.zip
-
-  build-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Build & Runtime Dependencies
-        run: python3 -m pip install --upgrade pip setuptools numpy pillow
-
-      - name: Build C Extension (GCC OpenMP)
-        run: python3 setup.py build_ext --inplace
-
-      - name: Run Automated Self-Test
-        run: python3 tests/ci_selftest.py
-
-      - name: Package Linux Tarball
+      - name: Package Linux Release Artifact
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p dist_pkg
-          cp smart_dither.py smartdither_c*.so LICENSE README.md CHANGELOG.md dist_pkg/
-          tar -czf smart-dither-linux-x64-py312.tar.gz -C dist_pkg .
+          mkdir -p dist/smart-dither-linux-x64
+          cp build/smart-dither build/libsmartdither_core.so include/smartdither_c_api.h README.md LICENSE dist/smart-dither-linux-x64/
+          tar -czf smart-dither-linux-x64.tar.gz -C dist smart-dither-linux-x64
 
-      - name: Upload Linux Artifact
-        uses: actions/upload-artifact@v6
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: smart-dither-linux-x64
-          path: smart-dither-linux-x64-py312.tar.gz
+          name: smart-dither-${{ matrix.name }}
+          path: |
+            smart-dither-win64.zip
+            smart-dither-linux-x64.tar.gz
 
   release:
-    needs: [ build-windows, build-linux ]
+    needs: build-and-test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download Release Assets
-        uses: actions/download-artifact@v6
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
         with:
-          path: release_assets
+          path: artifacts
           merge-multiple: true
 
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ github.ref_name }}"
-          REPO="${{ github.repository }}"
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/* --repo "$REPO" --clobber
-          else
-            gh release create "$TAG" release_assets/* --repo "$REPO" --title "smart-dither $TAG" --generate-notes
-          fi
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/smart-dither-win64.zip
+            artifacts/smart-dither-linux-x64.tar.gz
