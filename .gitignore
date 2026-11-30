@@ -48,3 +48,6 @@ build_corpus*.py
 doc_preprocess.py
 testdokument.py
 
+
+# CMake build definition
+!CMakeLists.txt
