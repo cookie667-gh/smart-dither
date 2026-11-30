@@ -5,6 +5,7 @@
 #define STBI_NO_HDR
 #define STBI_NO_PIC
 #include "stb_image.h"
+#undef STB_IMAGE_IMPLEMENTATION
 
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
@@ -15,9 +16,11 @@
 
 #include "sd_png1bit.hpp"
 #include "sd_jbig2_dyn.hpp"
+#include "sd_tiff.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -40,6 +43,36 @@ static double ms_since(Clock::time_point t0, Clock::time_point t1) {
 static std::string to_lower(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return s;
+}
+
+static bool is_supported_image_ext(const fs::path& p) {
+    std::string e = to_lower(p.extension().string());
+    return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" ||
+           e == ".tif" || e == ".tiff" || e == ".pbm" || e == ".pgm" || e == ".ppm" || e == ".tga";
+}
+
+// Natuerliche Sortierung (z.B. page2.png vor page10.png)
+static bool natural_less(const fs::path& pa, const fs::path& pb) {
+    std::string a = to_lower(pa.filename().string());
+    std::string b = to_lower(pb.filename().string());
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (std::isdigit(static_cast<unsigned char>(a[i])) && std::isdigit(static_cast<unsigned char>(b[j]))) {
+            size_t i0 = i, j0 = j;
+            while (i < a.size() && std::isdigit(static_cast<unsigned char>(a[i]))) ++i;
+            while (j < b.size() && std::isdigit(static_cast<unsigned char>(b[j]))) ++j;
+            std::string sa = a.substr(i0, i - i0), sb = b.substr(j0, j - j0);
+            size_t za = sa.find_first_not_of('0'), zb = sb.find_first_not_of('0');
+            std::string na = (za == std::string::npos) ? "0" : sa.substr(za);
+            std::string nb = (zb == std::string::npos) ? "0" : sb.substr(zb);
+            if (na.size() != nb.size()) return na.size() < nb.size();
+            if (na != nb) return na < nb;
+        } else {
+            if (a[i] != b[j]) return a[i] < b[j];
+            ++i; ++j;
+        }
+    }
+    return a.size() < b.size();
 }
 
 static fs::path next_available_path(const fs::path& p) {
@@ -79,7 +112,15 @@ static std::vector<fs::path> expand_inputs(const std::vector<std::string>& raw_a
                         matches.push_back(entry.path());
                 }
             }
-            std::sort(matches.begin(), matches.end());
+            std::sort(matches.begin(), matches.end(), natural_less);
+            out.insert(out.end(), matches.begin(), matches.end());
+        } else if (fs::is_directory(arg)) {
+            std::vector<fs::path> matches;
+            for (const auto& entry : fs::directory_iterator(arg)) {
+                if (entry.is_regular_file() && is_supported_image_ext(entry.path()))
+                    matches.push_back(entry.path());
+            }
+            std::sort(matches.begin(), matches.end(), natural_less);
             out.insert(out.end(), matches.begin(), matches.end());
         } else if (fs::is_regular_file(arg)) {
             out.emplace_back(arg);
@@ -102,10 +143,17 @@ struct Options {
     bool fast_jb2 = false;
     bool lossy_safe = false;
     bool parallel = true;
-    bool parallel_explicit = false;
     bool profile = false;
     std::string explicit_output;
     std::vector<std::string> positional;
+};
+
+struct PageTask {
+    fs::path source_path;
+    int page_index = 0;      // 0-basiert innerhalb der Datei
+    int total_in_file = 1;
+    sd::DecodedPage decoded; // bereits vorab dekodiert (nur fuer Multi-Page-TIFF)
+    bool predecoded = false;
 };
 
 struct PageResult {
@@ -121,81 +169,46 @@ struct PageResult {
 };
 
 static int compute_jbig2_flags(const Options& opt) {
-    if (opt.mode == SD_METHOD_BAYER4) return 8;      // HALFTONE
-    if (opt.lossy_safe)               return 6;      // LOSSY_SAFE
-    if (opt.fast_jb2)                 return 16;     // FAST
-    return 0;                                        // BALANCED
+    if (opt.mode == SD_METHOD_BAYER4) return 8;
+    if (opt.lossy_safe)               return 6;
+    if (opt.fast_jb2)                 return 16;
+    return 0;
 }
 
-static PageResult dither_one_file(const fs::path& in_path, const Options& opt, int max_bands) {
-    PageResult res;
-    auto t0 = Clock::now();
-
-    std::ifstream ifs(in_path, std::ios::binary | std::ios::ate);
-    if (!ifs) { res.err = "Kann Datei nicht oeffnen: " + in_path.string(); return res; }
+static bool read_file_bytes(const fs::path& p, std::vector<uint8_t>& out, std::string& err) {
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs) { err = "Kann Datei nicht oeffnen: " + p.string(); return false; }
     std::streamsize sz = ifs.tellg();
     ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> file_bytes(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(file_bytes.data()), sz)) {
-        res.err = "Lesefehler: " + in_path.string();
-        return res;
+    out.resize(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+        err = "Lesefehler: " + p.string();
+        return false;
+    }
+    return true;
+}
+
+static PageResult dither_gray_page(
+    std::vector<uint8_t> gray, int w, int h, float raw_dx, float raw_dy,
+    const Options& opt, int max_bands, Clock::time_point t0
+) {
+    PageResult res;
+    float dx = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dx > 0.0f ? raw_dx : 300.0f);
+    float dy = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dy > 0.0f ? raw_dy : dx);
+    if (opt.dpi_override <= 0.0f && opt.fit_a4 && (std::fabs(dx - 72.0f) < 1.0f || std::fabs(dx - 96.0f) < 1.0f)) {
+        dx = dy = 300.0f;
     }
 
-    float dx = 300.0f, dy = 300.0f;
-    if (opt.dpi_override > 0.0f) {
-        dx = dy = opt.dpi_override;
-    } else {
-        float rx = 0.0f, ry = 0.0f;
-        if (sd::read_image_dpi(file_bytes, rx, ry) && rx > 0.0f && ry > 0.0f) {
-            dx = rx; dy = ry;
-        }
-        if (opt.fit_a4 && (std::fabs(dx - 72.0f) < 1.0f || std::fabs(dx - 96.0f) < 1.0f)) {
-            dx = dy = 300.0f;
-        }
-    }
-
-    int info_w = 0, info_h = 0, info_comp = 0;
-    bool has_alpha = stbi_info_from_memory(file_bytes.data(), static_cast<int>(file_bytes.size()), &info_w, &info_h, &info_comp)
-                     && (info_comp == 2 || info_comp == 4);
-    int w = 0, h = 0, comp = 0;
-    int req_comp = has_alpha ? 0 : 1; // Bei Gray/RGB spart req_comp=1 67% RAM & 1 Kopie
-    unsigned char* decoded = stbi_load_from_memory(file_bytes.data(), static_cast<int>(file_bytes.size()), &w, &h, &comp, req_comp);
-    if (!decoded || w <= 0 || h <= 0) {
-        res.err = "Bild-Dekodierung fehlgeschlagen: " + in_path.string();
-        return res;
-    }
-
-    std::vector<uint8_t> gray(static_cast<size_t>(w) * static_cast<size_t>(h));
-    const size_t npix = gray.size();
-    if (req_comp == 1 || comp == 1) {
-        std::memcpy(gray.data(), decoded, npix);
-    } else if (comp == 2) {
-        for (size_t i = 0; i < npix; ++i) {
-            int g = decoded[2 * i], a = decoded[2 * i + 1];
-            gray[i] = static_cast<uint8_t>((g * a + 255 * (255 - a) + 127) / 255);
-        }
-    } else {
-        for (size_t i = 0; i < npix; ++i) {
-            int r = decoded[4 * i], g = decoded[4 * i + 1], b = decoded[4 * i + 2], a = decoded[4 * i + 3];
-            int l = (77 * r + 150 * g + 29 * b + 128) >> 8;
-            gray[i] = static_cast<uint8_t>((l * a + 255 * (255 - a) + 127) / 255);
-        }
-    }
-    stbi_image_free(decoded);
-    file_bytes.clear();
-    file_bytes.shrink_to_fit();
-
-    // Optional 2x Upscale
     if (opt.upscale_2x) {
         int nw = w * 2, nh = h * 2;
         std::vector<uint8_t> up(static_cast<size_t>(nw) * static_cast<size_t>(nh));
-        stbir_resize_uint8_linear(gray.data(), w, h, w, up.data(), nw, nh, nw, STBIR_1CHANNEL);
+        stbir_resize(gray.data(), w, h, w, up.data(), nw, nh, nw,
+                     STBIR_1CHANNEL, STBIR_TYPE_UINT8, STBIR_EDGE_CLAMP, STBIR_FILTER_CATMULLROM);
         gray.swap(up);
         w = nw; h = nh;
         dx *= 2.0f; dy *= 2.0f;
     }
 
-    // Optional Zero-Aliasing --fit-a4 (<= A4: 1:1 mit Weissrand; > A4: Downscale in 8-Bit vor Dithering)
     if (opt.fit_a4) {
         int a4_w = static_cast<int>(std::lround(8.267716535 * dx));
         int a4_h = static_cast<int>(std::lround(11.692913386 * dy));
@@ -227,16 +240,13 @@ static PageResult dither_one_file(const fs::path& in_path, const Options& opt, i
     res.packed.resize(static_cast<size_t>(h) * static_cast<size_t>(row_bytes));
     res.width = w; res.height = h; res.dpi_x = dx; res.dpi_y = dy;
 
-    // 1-Bit-Fast-Path (0-Bit-Diff, kein RLSA/Dithering)
     if (!opt.clean_edges && sd_pack_1bit_if_binary(gray.data(), res.packed.data(), w, h) == 1) {
-        auto t_end = Clock::now();
-        res.ms_prep = ms_since(t0, t_end);
+        res.ms_prep = ms_since(t0, Clock::now());
         res.backend = "1-Bit-FastPath";
         res.ok = true;
         return res;
     }
 
-    // Kontrastspreizung via schnellem 256-Bin-Histogramm
     float p_white_inv = 1.0f, p_low_text = 0.0f, inv_span_text = 1.0f;
     if (!opt.no_stretch) {
         float p02 = 0.0f, p2 = 0.0f, p98 = 255.0f;
@@ -249,14 +259,12 @@ static PageResult dither_one_file(const fs::path& in_path, const Options& opt, i
     }
     auto t_prep = Clock::now();
 
-    // RLSA Text-Maske
     int tm_w = (w + 1) / 2, tm_h = (h + 1) / 2;
     int scale_factor = (std::max(w, h) >= 3500) ? 2 : 1;
     std::vector<uint8_t> tm_half(static_cast<size_t>(tm_w) * static_cast<size_t>(tm_h));
     sd_build_rlsa_mask(gray.data(), tm_half.data(), w, h, p_white_inv, scale_factor, max_bands);
     auto t_rlsa = Clock::now();
 
-    // Kern-Pipeline
     sd_process_pipeline(
         gray.data(), tm_half.data(), res.packed.data(),
         w, h, tm_w, tm_h, opt.mode,
@@ -274,14 +282,70 @@ static PageResult dither_one_file(const fs::path& in_path, const Options& opt, i
     return res;
 }
 
+static PageResult process_task(PageTask& task, const Options& opt, int max_bands) {
+    auto t0 = Clock::now();
+    if (task.predecoded) {
+        return dither_gray_page(std::move(task.decoded.gray), task.decoded.width, task.decoded.height,
+                                task.decoded.dpi_x, task.decoded.dpi_y, opt, max_bands, t0);
+    }
+    PageResult res;
+    std::vector<uint8_t> file_bytes;
+    if (!read_file_bytes(task.source_path, file_bytes, res.err)) return res;
+
+    if (sd::is_tiff_bytes(file_bytes)) {
+        std::vector<sd::DecodedPage> pgs;
+        if (!sd::decode_tiff_pages(file_bytes, pgs, res.err) || pgs.empty()) return res;
+        file_bytes.clear(); file_bytes.shrink_to_fit();
+        return dither_gray_page(std::move(pgs[0].gray), pgs[0].width, pgs[0].height,
+                                pgs[0].dpi_x, pgs[0].dpi_y, opt, max_bands, t0);
+    }
+
+    float rx = 0.0f, ry = 0.0f;
+    sd::read_image_dpi(file_bytes, rx, ry);
+
+    int info_w = 0, info_h = 0, info_comp = 0;
+    bool has_alpha = stbi_info_from_memory(file_bytes.data(), static_cast<int>(file_bytes.size()), &info_w, &info_h, &info_comp)
+                     && (info_comp == 2 || info_comp == 4);
+    int w = 0, h = 0, comp = 0;
+    int req_comp = has_alpha ? 0 : 1;
+    unsigned char* decoded = stbi_load_from_memory(file_bytes.data(), static_cast<int>(file_bytes.size()), &w, &h, &comp, req_comp);
+    if (!decoded || w <= 0 || h <= 0) {
+        res.err = "Bild-Dekodierung fehlgeschlagen: " + task.source_path.string();
+        return res;
+    }
+
+    std::vector<uint8_t> gray(static_cast<size_t>(w) * static_cast<size_t>(h));
+    const size_t npix = gray.size();
+    if (req_comp == 1 || comp == 1) {
+        std::memcpy(gray.data(), decoded, npix);
+    } else if (comp == 2) {
+        for (size_t i = 0; i < npix; ++i) {
+            int g = decoded[2 * i], a = decoded[2 * i + 1];
+            gray[i] = static_cast<uint8_t>((g * a + 255 * (255 - a) + 127) / 255);
+        }
+    } else {
+        for (size_t i = 0; i < npix; ++i) {
+            int r = decoded[4 * i], g = decoded[4 * i + 1], b = decoded[4 * i + 2], a = decoded[4 * i + 3];
+            int l = (77 * r + 150 * g + 29 * b + 128) >> 8;
+            gray[i] = static_cast<uint8_t>((l * a + 255 * (255 - a) + 127) / 255);
+        }
+    }
+    stbi_image_free(decoded);
+    file_bytes.clear(); file_bytes.shrink_to_fit();
+
+    return dither_gray_page(std::move(gray), w, h, rx, ry, opt, max_bands, t0);
+}
+
 static void print_help() {
     std::cout <<
         "smart-dither v8.0.0 (Standalone C++20 Zero-Dependency CLI)\n"
-        "Usage: smart-dither <input...> [output.(png|pbm|jb2|pdf)] [options]\n\n"
+        "Usage: smart-dither <input(s)|folder> [output.(png|pbm|jb2|pdf)] [options]\n\n"
+        "Inputs: PNG, JPEG, BMP, TGA, PNM, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n\n"
         "Options:\n"
+        "  -o, --output <p>   Explicit output file path\n"
         "  --sa               Structure-Aware dithering (Sign-Lap-SF4)\n"
         "  --hq               2-pass Constrained DBS refinement (with --sa)\n"
-        "  --bayer4           4x4 ordered Bayer dither (uses JBIG2 Halftone flags=8)\n"
+        "  --bayer4           4x4 ordered Bayer dither (JBIG2 Halftone flags=8)\n"
         "  --method <name>    floyd_steinberg | burkes | ostromoukhov | zhou_fang | structure_aware | bayer4\n"
         "  --fit-a4           Center <=A4 at native DPI with white borders; downscale >A4 in 8-bit\n"
         "  --dpi <N>          Override input DPI (e.g. 300)\n"
@@ -292,7 +356,7 @@ static void print_help() {
         "  -u, --upscale      2x upscale before dithering\n"
         "  --fast             JBIG2 fast profile (flags=16)\n"
         "  --lossy-safe       JBIG2 Xerox-safe symbol profile (flags=6)\n"
-        "  --parallel         Force parallel batch processing (default for >1 files)\n"
+        "  --parallel         Force parallel batch processing (default for >1 pages)\n"
         "  --no-parallel      Disable parallel batch processing\n"
         "  --profile          Print stage timings\n"
         "  --version          Print version\n";
@@ -313,8 +377,8 @@ int main(int argc, char** argv) {
         else if (a == "-u" || a == "--upscale") opt.upscale_2x = true;
         else if (a == "--fast") opt.fast_jb2 = true;
         else if (a == "--lossy-safe") opt.lossy_safe = true;
-        else if (a == "--parallel") { opt.parallel = true; opt.parallel_explicit = true; }
-        else if (a == "--no-parallel") { opt.parallel = false; opt.parallel_explicit = true; }
+        else if (a == "--parallel") opt.parallel = true;
+        else if (a == "--no-parallel") opt.parallel = false;
         else if (a == "--profile") opt.profile = true;
         else if ((a == "-o" || a == "--output") && i + 1 < argc) opt.explicit_output = argv[++i];
         else if (a == "--dpi" && i + 1 < argc) opt.dpi_override = std::stof(argv[++i]);
@@ -331,22 +395,19 @@ int main(int argc, char** argv) {
             else if (m == "bayer4") opt.mode = SD_METHOD_BAYER4;
             else { std::cerr << "Unbekannte Methode: " << m << "\n"; return 2; }
         } else if (!a.empty() && a[0] == '-') {
-            std::cerr << "Unbekannte Option: " << a << "\n";
-            return 2;
+            std::cerr << "Unbekannte Option: " << a << "\n"; return 2;
         } else {
             opt.positional.push_back(a);
         }
     }
-
     if (opt.positional.empty()) { print_help(); return 1; }
 
-    // Letztes Positional-Argument ist Output, wenn es mehr als 1 Argument gibt und eine bekannte Ausgabe-Endung hat (oder nicht existiert)
     fs::path output_arg = opt.explicit_output;
     std::vector<std::string> input_specs = opt.positional;
     if (output_arg.empty() && input_specs.size() >= 2) {
         std::string last = input_specs.back();
         std::string ext = to_lower(fs::path(last).extension().string());
-        if (last.find('*') == std::string::npos &&
+        if (last.find('*') == std::string::npos && !fs::is_directory(last) &&
             (ext == ".pdf" || ext == ".jb2" || ext == ".jbig2" || ext == ".pbm" || (!fs::exists(last) && ext == ".png"))) {
             output_arg = fs::path(last);
             input_specs.pop_back();
@@ -354,35 +415,57 @@ int main(int argc, char** argv) {
     }
 
     auto files = expand_inputs(input_specs);
-    if (files.empty()) {
-        std::cerr << "Keine Eingabedateien gefunden.\n";
-        return 1;
+    if (files.empty()) { std::cerr << "Keine Eingabedateien gefunden.\n"; return 1; }
+
+    // Multi-Page-TIFFs in einzelne PageTasks auffaechern
+    auto t_all0 = Clock::now();
+    std::vector<PageTask> tasks;
+    tasks.reserve(files.size());
+    for (const auto& f : files) {
+        std::string ext = to_lower(f.extension().string());
+        if (ext == ".tif" || ext == ".tiff") {
+            std::vector<uint8_t> bytes;
+            std::string err;
+            if (!read_file_bytes(f, bytes, err)) { std::cerr << "Fehler: " << err << "\n"; return 1; }
+            std::vector<sd::DecodedPage> pgs;
+            if (!sd::decode_tiff_pages(bytes, pgs, err)) { std::cerr << "Fehler (" << f.filename().string() << "): " << err << "\n"; return 1; }
+            int tot = static_cast<int>(pgs.size());
+            for (int k = 0; k < tot; ++k) {
+                PageTask t;
+                t.source_path = f; t.page_index = k; t.total_in_file = tot;
+                t.decoded = std::move(pgs[static_cast<size_t>(k)]);
+                t.predecoded = true;
+                tasks.push_back(std::move(t));
+            }
+        } else {
+            PageTask t; t.source_path = f;
+            tasks.push_back(std::move(t));
+        }
     }
 
     fs::path exe_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
     sd::Jbig2Lib jb2;
     int cpus = sd::resolve_threads(0);
-    bool do_parallel = (files.size() > 1) && opt.parallel;
-    int bands_per_page = do_parallel ? std::max(1, cpus / static_cast<int>(std::min<size_t>(files.size(), static_cast<size_t>(cpus)))) : cpus;
+    bool do_parallel = (tasks.size() > 1) && opt.parallel;
+    int bands_per_page = do_parallel ? std::max(1, cpus / static_cast<int>(std::min<size_t>(tasks.size(), static_cast<size_t>(cpus)))) : cpus;
 
     std::string out_ext = to_lower(output_arg.extension().string());
-    bool is_multipage = (files.size() > 1) && (out_ext == ".pdf" || out_ext == ".jb2" || out_ext == ".jbig2");
+    bool is_multipage = (tasks.size() > 1) && (out_ext == ".pdf" || out_ext == ".jb2" || out_ext == ".jbig2");
 
-    auto t_all0 = Clock::now();
-    std::vector<PageResult> results(files.size());
+    std::vector<PageResult> results(tasks.size());
     if (do_parallel) {
         std::atomic<size_t> next_idx{0};
-        int nworkers = std::min<int>(cpus, static_cast<int>(files.size()));
+        int nworkers = std::min<int>(cpus, static_cast<int>(tasks.size()));
         sd::parallel_bands(nworkers, [&](int, int) {
             for (;;) {
                 size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= files.size()) break;
-                results[idx] = dither_one_file(files[idx], opt, bands_per_page);
+                if (idx >= tasks.size()) break;
+                results[idx] = process_task(tasks[idx], opt, bands_per_page);
             }
         });
     } else {
-        for (size_t i = 0; i < files.size(); ++i)
-            results[i] = dither_one_file(files[i], opt, cpus);
+        for (size_t i = 0; i < tasks.size(); ++i)
+            results[i] = process_task(tasks[i], opt, cpus);
     }
     auto t_dither = Clock::now();
 
@@ -414,9 +497,7 @@ int main(int argc, char** argv) {
             }
             sd::Jbig2PdfOutput pdf_out{};
             int rc = jb2.encode_pdf(pages.data(), static_cast<uint32_t>(pages.size()), jb2_flags, &pdf_out);
-            if (rc != 0) {
-                std::cerr << "Multi-Page PDF Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1;
-            }
+            if (rc != 0) { std::cerr << "Multi-Page PDF Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1; }
             bool ok_w = sd::write_jbig2_pdf(abs_out, pages, pdf_out, &out_sz);
             jb2.free_pdf_output(&pdf_out);
             if (!ok_w) { std::cerr << "PDF-Speicherfehler: " << abs_out.string() << "\n"; return 1; }
@@ -432,7 +513,7 @@ int main(int argc, char** argv) {
             jb2.free_buffer(out_buf);
         }
         auto t_end = Clock::now();
-        std::cout << "[" << results[0].backend << " | " << opt.method_name << " | " << files.size() << " Seiten] "
+        std::cout << "[" << results[0].backend << " | " << opt.method_name << " | " << tasks.size() << " Seiten] "
                   << (out_ext == ".pdf" ? "Multi-Page-PDF" : "Multi-Page-JBIG2") << " gespeichert: "
                   << abs_out.string() << " (" << (ms_since(t_all0, t_end) / 1000.0) << " s, "
                   << (out_sz / 1024.0) << " KB)\n";
@@ -443,12 +524,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Einzeldatei-Export
-    for (size_t i = 0; i < files.size(); ++i) {
+    for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& r = results[i];
-        fs::path target = (!output_arg.empty() && files.size() == 1)
+        std::string page_sfx;
+        if (tasks[i].total_in_file > 1) {
+            char pbuf[16];
+            std::snprintf(pbuf, sizeof(pbuf), "_p%03d", tasks[i].page_index + 1);
+            page_sfx = pbuf;
+        }
+        fs::path target = (!output_arg.empty() && tasks.size() == 1)
             ? output_arg
-            : (files[i].parent_path() / (files[i].stem().string() + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png"));
+            : (tasks[i].source_path.parent_path() /
+               (tasks[i].source_path.stem().string() + page_sfx + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png"));
         target = next_available_path(fs::absolute(target));
         std::string ext = to_lower(target.extension().string());
 
@@ -462,28 +549,23 @@ int main(int argc, char** argv) {
                 std::cerr << "PBM-Speicherfehler: " << target.string() << "\n"; return 1;
             }
         } else if (ext == ".jb2" || ext == ".jbig2" || ext == ".pdf") {
-            if (!jb2.load(exe_dir)) {
-                std::cerr << "Fehler: jbig2_wic.dll / libjbig2.so nicht gefunden.\n"; return 1;
-            }
+            if (!jb2.load(exe_dir)) { std::cerr << "Fehler: jbig2_wic.dll / libjbig2.so nicht gefunden.\n"; return 1; }
             uint8_t* out_buf = nullptr;
             size_t out_sz = 0;
-            int rc = 0;
             if (ext == ".pdf") {
-                if (!jb2.encode_pdf || !jb2.free_pdf_output) {
-                    std::cerr << "DLL unterstuetzt jbig2_encode_pdf_1bpp nicht.\n"; return 1;
-                }
+                if (!jb2.encode_pdf || !jb2.free_pdf_output) { std::cerr << "DLL unterstuetzt jbig2_encode_pdf_1bpp nicht.\n"; return 1; }
                 std::vector<sd::Jbig2PageInput> pg{{ r.packed.data(),
                     static_cast<uint32_t>(r.width), static_cast<uint32_t>(r.height),
                     static_cast<uint32_t>((r.width + 7) >> 3),
                     static_cast<double>(r.dpi_x), static_cast<double>(r.dpi_y) }};
                 sd::Jbig2PdfOutput pdf_out{};
-                rc = jb2.encode_pdf(pg.data(), 1, jb2_flags, &pdf_out);
+                int rc = jb2.encode_pdf(pg.data(), 1, jb2_flags, &pdf_out);
                 if (rc != 0) { std::cerr << "PDF Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1; }
                 bool ok_w = sd::write_jbig2_pdf(target, pg, pdf_out, &out_sz);
                 jb2.free_pdf_output(&pdf_out);
                 if (!ok_w) { std::cerr << "PDF-Speicherfehler: " << target.string() << "\n"; return 1; }
             } else {
-                rc = jb2.encode_1bpp(r.packed.data(),
+                int rc = jb2.encode_1bpp(r.packed.data(),
                     static_cast<uint32_t>(r.width), static_cast<uint32_t>(r.height),
                     static_cast<uint32_t>((r.width + 7) >> 3),
                     static_cast<double>(r.dpi_x), static_cast<double>(r.dpi_y),
