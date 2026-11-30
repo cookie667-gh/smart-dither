@@ -51,7 +51,6 @@ static bool is_supported_image_ext(const fs::path& p) {
            e == ".tif" || e == ".tiff" || e == ".pbm" || e == ".pgm" || e == ".ppm" || e == ".tga";
 }
 
-// Natuerliche Sortierung (z.B. page2.png vor page10.png)
 static bool natural_less(const fs::path& pa, const fs::path& pb) {
     std::string a = to_lower(pa.filename().string());
     std::string b = to_lower(pb.filename().string());
@@ -130,16 +129,16 @@ static std::vector<fs::path> expand_inputs(const std::vector<std::string>& raw_a
 }
 
 struct Options {
-    int mode = SD_METHOD_FS;
-    std::string method_name = "floyd_steinberg";
+    int mode = SD_METHOD_STRUCTURE_AWARE;
+    std::string method_name = "structure_aware";
     float gamma = 1.0f;
     float sharpen = 0.6f;
     float dpi_override = 0.0f;
     bool no_stretch = false;
     bool upscale_2x = false;
-    bool clean_edges = false;
     bool hq_dbs = false;
     bool fit_a4 = false;
+    bool fit_a4_explicit = false;
     bool fast_jb2 = false;
     bool lossy_safe = false;
     bool parallel = true;
@@ -150,9 +149,9 @@ struct Options {
 
 struct PageTask {
     fs::path source_path;
-    int page_index = 0;      // 0-basiert innerhalb der Datei
+    int page_index = 0;
     int total_in_file = 1;
-    sd::DecodedPage decoded; // bereits vorab dekodiert (nur fuer Multi-Page-TIFF)
+    sd::DecodedPage decoded;
     bool predecoded = false;
 };
 
@@ -240,7 +239,7 @@ static PageResult dither_gray_page(
     res.packed.resize(static_cast<size_t>(h) * static_cast<size_t>(row_bytes));
     res.width = w; res.height = h; res.dpi_x = dx; res.dpi_y = dy;
 
-    if (!opt.clean_edges && sd_pack_1bit_if_binary(gray.data(), res.packed.data(), w, h) == 1) {
+    if (sd_pack_1bit_if_binary(gray.data(), res.packed.data(), w, h) == 1) {
         res.ms_prep = ms_since(t0, Clock::now());
         res.backend = "1-Bit-FastPath";
         res.ok = true;
@@ -270,7 +269,7 @@ static PageResult dither_gray_page(
         w, h, tm_w, tm_h, opt.mode,
         p_white_inv, p_low_text, inv_span_text,
         opt.gamma, opt.sharpen,
-        opt.clean_edges ? 1 : 0, opt.hq_dbs ? 1 : 0, max_bands
+        0, opt.hq_dbs ? 1 : 0, max_bands
     );
     auto t_core = Clock::now();
 
@@ -338,28 +337,24 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
 
 static void print_help() {
     std::cout <<
-        "smart-dither v8.0.0 (Standalone C++20 Zero-Dependency CLI)\n"
+        "smart-dither v8.0.1 (Standalone C++20 Zero-Dependency CLI)\n"
         "Usage: smart-dither <input(s)|folder> [output.(png|pbm|jb2|pdf)] [options]\n\n"
-        "Inputs: PNG, JPEG, BMP, TGA, PNM, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n\n"
+        "Inputs: PNG, JPEG, BMP, TGA, PNM, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
+        "Default: Structure-Aware (Sign-Lap-SF4); --fit-a4 is automatic for PDF output.\n\n"
         "Options:\n"
-        "  -o, --output <p>   Explicit output file path\n"
-        "  --sa               Structure-Aware dithering (Sign-Lap-SF4)\n"
-        "  --hq               2-pass Constrained DBS refinement (with --sa)\n"
-        "  --bayer4           4x4 ordered Bayer dither (JBIG2 Halftone flags=8)\n"
-        "  --method <name>    floyd_steinberg | burkes | ostromoukhov | zhou_fang | structure_aware | bayer4\n"
-        "  --fit-a4           Center <=A4 at native DPI with white borders; downscale >A4 in 8-bit\n"
-        "  --dpi <N>          Override input DPI (e.g. 300)\n"
-        "  --clean-edges      Conservative 3x3 isolated pixel/pinhole cleaner\n"
-        "  --gamma <G>        Gamma correction (default: 1.0)\n"
-        "  --sharpen <S>      Text unsharp strength (default: 0.6)\n"
-        "  --no-stretch       Disable automatic contrast stretching\n"
-        "  -u, --upscale      2x upscale before dithering\n"
-        "  --fast             JBIG2 fast profile (flags=16)\n"
-        "  --lossy-safe       JBIG2 Xerox-safe symbol profile (flags=6)\n"
-        "  --parallel         Force parallel batch processing (default for >1 pages)\n"
-        "  --no-parallel      Disable parallel batch processing\n"
-        "  --profile          Print stage timings\n"
-        "  --version          Print version\n";
+        "  -o, --output <path>  Explicit output file path\n"
+        "  --hq                 High-quality 2-pass Constrained DBS refinement\n"
+        "  --fs                 Classic Floyd-Steinberg dithering\n"
+        "  --burkes             Burkes error diffusion\n"
+        "  --bayer4             4x4 ordered Bayer dither (JBIG2 Halftone flags=8)\n"
+        "  --fit-a4             Center <=A4 with white borders; downscale >A4 in 8-bit (auto for PDF)\n"
+        "  --no-fit             Disable automatic A4 fitting for PDF output\n"
+        "  --dpi <N>            Override input DPI (e.g. 300)\n"
+        "  --fast               JBIG2 fast profile (flags=16)\n"
+        "  --lossy-safe         JBIG2 Xerox-safe symbol profile (flags=6)\n"
+        "  --profile            Print stage timings\n"
+        "  --version            Print version\n"
+        "  -h, --help           Show this help message\n";
 }
 
 int main(int argc, char** argv) {
@@ -367,34 +362,25 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_help(); return 0; }
-        else if (a == "--version") { std::cout << "smart-dither 8.0.0 (C++20 /MT)\n"; return 0; }
+        else if (a == "--version") { std::cout << "smart-dither 8.0.1 (C++20 /MT)\n"; return 0; }
         else if (a == "--sa") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; }
-        else if (a == "--bayer4") { opt.mode = SD_METHOD_BAYER4; opt.method_name = "bayer4"; }
-        else if (a == "--hq") opt.hq_dbs = true;
-        else if (a == "--fit-a4") opt.fit_a4 = true;
-        else if (a == "--clean-edges") opt.clean_edges = true;
-        else if (a == "--no-stretch") opt.no_stretch = true;
-        else if (a == "-u" || a == "--upscale") opt.upscale_2x = true;
+        else if (a == "--hq") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; opt.hq_dbs = true; }
+        else if (a == "--fs") { opt.mode = SD_METHOD_FS; opt.method_name = "floyd_steinberg"; opt.hq_dbs = false; }
+        else if (a == "--burkes") { opt.mode = SD_METHOD_BURKES; opt.method_name = "burkes"; opt.hq_dbs = false; }
+        else if (a == "--bayer4") { opt.mode = SD_METHOD_BAYER4; opt.method_name = "bayer4"; opt.hq_dbs = false; }
+        else if (a == "--fit-a4") { opt.fit_a4 = true; opt.fit_a4_explicit = true; }
+        else if (a == "--no-fit") { opt.fit_a4 = false; opt.fit_a4_explicit = true; }
         else if (a == "--fast") opt.fast_jb2 = true;
         else if (a == "--lossy-safe") opt.lossy_safe = true;
-        else if (a == "--parallel") opt.parallel = true;
-        else if (a == "--no-parallel") opt.parallel = false;
         else if (a == "--profile") opt.profile = true;
+        else if (a == "--no-parallel") opt.parallel = false;
+        else if (a == "--no-stretch") opt.no_stretch = true;
+        else if (a == "-u" || a == "--upscale") opt.upscale_2x = true;
         else if ((a == "-o" || a == "--output") && i + 1 < argc) opt.explicit_output = argv[++i];
         else if (a == "--dpi" && i + 1 < argc) opt.dpi_override = std::stof(argv[++i]);
         else if (a == "--gamma" && i + 1 < argc) opt.gamma = std::stof(argv[++i]);
         else if (a == "--sharpen" && i + 1 < argc) opt.sharpen = std::stof(argv[++i]);
-        else if (a == "--method" && i + 1 < argc) {
-            std::string m = to_lower(argv[++i]);
-            opt.method_name = m;
-            if (m == "floyd_steinberg" || m == "fs") opt.mode = SD_METHOD_FS;
-            else if (m == "burkes") opt.mode = SD_METHOD_BURKES;
-            else if (m == "ostromoukhov") opt.mode = SD_METHOD_OSTROMOUKHOV;
-            else if (m == "zhou_fang") opt.mode = SD_METHOD_ZHOU_FANG;
-            else if (m == "structure_aware" || m == "sa") opt.mode = SD_METHOD_STRUCTURE_AWARE;
-            else if (m == "bayer4") opt.mode = SD_METHOD_BAYER4;
-            else { std::cerr << "Unbekannte Methode: " << m << "\n"; return 2; }
-        } else if (!a.empty() && a[0] == '-') {
+        else if (!a.empty() && a[0] == '-') {
             std::cerr << "Unbekannte Option: " << a << "\n"; return 2;
         } else {
             opt.positional.push_back(a);
@@ -414,10 +400,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    std::string out_ext = to_lower(output_arg.extension().string());
+    if (!opt.fit_a4_explicit && out_ext == ".pdf") {
+        opt.fit_a4 = true;
+    }
+
     auto files = expand_inputs(input_specs);
     if (files.empty()) { std::cerr << "Keine Eingabedateien gefunden.\n"; return 1; }
 
-    // Multi-Page-TIFFs in einzelne PageTasks auffaechern
     auto t_all0 = Clock::now();
     std::vector<PageTask> tasks;
     tasks.reserve(files.size());
@@ -449,7 +439,6 @@ int main(int argc, char** argv) {
     bool do_parallel = (tasks.size() > 1) && opt.parallel;
     int bands_per_page = do_parallel ? std::max(1, cpus / static_cast<int>(std::min<size_t>(tasks.size(), static_cast<size_t>(cpus)))) : cpus;
 
-    std::string out_ext = to_lower(output_arg.extension().string());
     bool is_multipage = (tasks.size() > 1) && (out_ext == ".pdf" || out_ext == ".jb2" || out_ext == ".jbig2");
 
     std::vector<PageResult> results(tasks.size());
