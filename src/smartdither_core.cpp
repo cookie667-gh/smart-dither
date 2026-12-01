@@ -39,7 +39,7 @@ static float DBS_C[9][9];
 static float DBS_G1D[5];
 
 static void init_luts(void) {
-    int v, i, d, y, x, dy, dx;
+    int v, i, d, x, dy, dx;
     for (v = 0; v < 256; v++) {
         int idx = 0;
         for (i = 0; i < 8; i++) {
@@ -670,7 +670,7 @@ static void run_constrained_dbs_c(
     uint8_t* row_active  = (uint8_t*)calloc((size_t)height, 1);
     uint8_t* row_need_ce = (uint8_t*)calloc((size_t)height, 1);
     uint8_t* row_need_e0 = (uint8_t*)calloc((size_t)height, 1);
-    int y, iter, pass;
+    int iter, pass;
 
     if (!row_active || !row_need_ce || !row_need_e0) {
         free(row_active); free(row_need_ce); free(row_need_e0);

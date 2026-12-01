@@ -65,7 +65,7 @@ jobs:
               in_png = os.path.join(td, "grad.png")
               out_png = os.path.join(td, "grad_out.png")
               Image.fromarray(grad).save(in_png, dpi=(300, 300))
-              subprocess.run([exe, in_png, out_png, "--hq", "--profile"], check=True)
+              subprocess.run([exe, in_png, out_png, "--deskew", "--clean-borders", "--hq", "--profile"], check=True)
               with Image.open(out_png) as im:
                   assert im.mode == "1" and im.size == (400, 500), f"Unexpected PNG output: {im.mode}, {im.size}"
 

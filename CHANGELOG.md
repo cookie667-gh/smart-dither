@@ -1,3 +1,13 @@
+## [8.1.0] - 2026-12-01
+### Added
+- **--deskew**: Automatic document page straightening (+-5 deg) using vertical gradient projection variance with subpixel 3-tap smoothing and strict confidence safeguards.
+- **--clean-borders**: Automatic content-box-based border cleaning (whiteout outside content box); removes dark scanning shadows, ISO hole punches, and corner staples without shifting page layout.
+### Changed
+- Streamlined CLI: Structure-Aware is the default; direct flags --hq, --fs, --burkes, --bayer4 replace legacy --method.
+- Automatic A4 fitting (--fit-a4) for PDF output by default (--no-fit to disable).
+### Removed
+- Removed obsolete benchmark diffusion tables (OSTRO_LUT, ZHOU_LUT) from src/smartdither_core.cpp.
+- Removed legacy hit-or-miss --clean-edges pass (0.00% measured compression gain on real scans).
 # Changelog
 
 All notable changes to `smart-dither` are documented in this file.

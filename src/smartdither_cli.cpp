@@ -1,5 +1,6 @@
 #include "smartdither_c_api.h"
 #include "sd_parallel.hpp"
+#include "sd_preprocess.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
@@ -139,6 +140,8 @@ struct Options {
     bool hq_dbs = false;
     bool fit_a4 = false;
     bool fit_a4_explicit = false;
+    bool deskew = false;
+    bool clean_borders = false;
     bool fast_jb2 = false;
     bool lossy_safe = false;
     bool parallel = true;
@@ -162,7 +165,7 @@ struct PageResult {
     float dpi_x = 300.0f;
     float dpi_y = 300.0f;
     std::string backend;
-    double ms_prep = 0.0, ms_rlsa = 0.0, ms_core = 0.0;
+    double ms_pre = 0.0, ms_prep = 0.0, ms_rlsa = 0.0, ms_core = 0.0;
     bool ok = false;
     std::string err;
 };
@@ -197,6 +200,15 @@ static PageResult dither_gray_page(
     if (opt.dpi_override <= 0.0f && opt.fit_a4 && (std::fabs(dx - 72.0f) < 1.0f || std::fabs(dx - 96.0f) < 1.0f)) {
         dx = dy = 300.0f;
     }
+
+    auto t_pre0 = Clock::now();
+    if (opt.deskew) {
+        sd::deskew_gray(gray, w, h, max_bands);
+    }
+    if (opt.clean_borders) {
+        sd::clean_borders_gray(gray, w, h, dx, dy);
+    }
+    auto t_pre1 = Clock::now();
 
     if (opt.upscale_2x) {
         int nw = w * 2, nh = h * 2;
@@ -240,12 +252,14 @@ static PageResult dither_gray_page(
     res.width = w; res.height = h; res.dpi_x = dx; res.dpi_y = dy;
 
     if (sd_pack_1bit_if_binary(gray.data(), res.packed.data(), w, h) == 1) {
-        res.ms_prep = ms_since(t0, Clock::now());
+        res.ms_pre = ms_since(t_pre0, t_pre1);
+        res.ms_prep = ms_since(t_pre1, Clock::now());
         res.backend = "1-Bit-FastPath";
         res.ok = true;
         return res;
     }
 
+    auto t_prep0 = Clock::now();
     float p_white_inv = 1.0f, p_low_text = 0.0f, inv_span_text = 1.0f;
     if (!opt.no_stretch) {
         float p02 = 0.0f, p2 = 0.0f, p98 = 255.0f;
@@ -256,7 +270,7 @@ static PageResult dither_gray_page(
         float p_high_text = std::max(p98 / 255.0f, p_low_text + 0.1f);
         inv_span_text = 1.0f / (p_high_text - p_low_text);
     }
-    auto t_prep = Clock::now();
+    auto t_prep1 = Clock::now();
 
     int tm_w = (w + 1) / 2, tm_h = (h + 1) / 2;
     int scale_factor = (std::max(w, h) >= 3500) ? 2 : 1;
@@ -273,8 +287,9 @@ static PageResult dither_gray_page(
     );
     auto t_core = Clock::now();
 
-    res.ms_prep = ms_since(t0, t_prep);
-    res.ms_rlsa = ms_since(t_prep, t_rlsa);
+    res.ms_pre  = ms_since(t_pre0, t_pre1);
+    res.ms_prep = ms_since(t_prep0, t_prep1);
+    res.ms_rlsa = ms_since(t_prep1, t_rlsa);
     res.ms_core = ms_since(t_rlsa, t_core);
     res.backend = "C++20-Core";
     res.ok = true;
@@ -337,12 +352,14 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
 
 static void print_help() {
     std::cout <<
-        "smart-dither v8.0.1 (Standalone C++20 Zero-Dependency CLI)\n"
+        "smart-dither v8.1.0 (Standalone C++20 Zero-Dependency CLI)\n"
         "Usage: smart-dither <input(s)|folder> [output.(png|pbm|jb2|pdf)] [options]\n\n"
         "Inputs: PNG, JPEG, BMP, TGA, PNM, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
         "Default: Structure-Aware (Sign-Lap-SF4); --fit-a4 is automatic for PDF output.\n\n"
         "Options:\n"
         "  -o, --output <path>  Explicit output file path\n"
+        "  --deskew             Straighten pages (+-5 deg, projection variance + confidence check)\n"
+        "  --clean-borders      Clean borders, hole punches and staples (whiteout outside content box)\n"
         "  --hq                 High-quality 2-pass Constrained DBS refinement\n"
         "  --fs                 Classic Floyd-Steinberg dithering\n"
         "  --burkes             Burkes error diffusion\n"
@@ -352,7 +369,7 @@ static void print_help() {
         "  --dpi <N>            Override input DPI (e.g. 300)\n"
         "  --fast               JBIG2 fast profile (flags=16)\n"
         "  --lossy-safe         JBIG2 Xerox-safe symbol profile (flags=6)\n"
-        "  --profile            Print stage timings\n"
+        "  --profile            Print stage timings (Pre/Prep/RLSA/Core/Save)\n"
         "  --version            Print version\n"
         "  -h, --help           Show this help message\n";
 }
@@ -362,12 +379,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_help(); return 0; }
-        else if (a == "--version") { std::cout << "smart-dither 8.0.1 (C++20 /MT)\n"; return 0; }
+        else if (a == "--version") { std::cout << "smart-dither 8.1.0 (C++20 /MT)\n"; return 0; }
         else if (a == "--sa") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; }
         else if (a == "--hq") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; opt.hq_dbs = true; }
         else if (a == "--fs") { opt.mode = SD_METHOD_FS; opt.method_name = "floyd_steinberg"; opt.hq_dbs = false; }
         else if (a == "--burkes") { opt.mode = SD_METHOD_BURKES; opt.method_name = "burkes"; opt.hq_dbs = false; }
         else if (a == "--bayer4") { opt.mode = SD_METHOD_BAYER4; opt.method_name = "bayer4"; opt.hq_dbs = false; }
+        else if (a == "--deskew") opt.deskew = true;
+        else if (a == "--clean-borders") opt.clean_borders = true;
         else if (a == "--fit-a4") { opt.fit_a4 = true; opt.fit_a4_explicit = true; }
         else if (a == "--no-fit") { opt.fit_a4 = false; opt.fit_a4_explicit = true; }
         else if (a == "--fast") opt.fast_jb2 = true;
@@ -575,7 +594,7 @@ int main(int argc, char** argv) {
         std::cout << "[" << r.backend << " | " << opt.method_name << "] Gespeichert: "
                   << target.string() << " (" << kb << " KB)\n";
         if (opt.profile) {
-            std::cout << "  Profile: Prep " << r.ms_prep << " ms | RLSA " << r.ms_rlsa
+            std::cout << "  Profile: Pre " << r.ms_pre << " ms | Prep " << r.ms_prep << " ms | RLSA " << r.ms_rlsa
                       << " ms | Core " << r.ms_core << " ms | Save " << ms_since(t_sv0, t_sv1) << " ms\n";
         }
     }
