@@ -66,7 +66,7 @@ inline bool read_image_dpi(const std::vector<uint8_t>& file_bytes, float& dpi_x,
         while (pos + 12 <= n) {
             uint32_t len = (uint32_t(d[pos]) << 24) | (uint32_t(d[pos + 1]) << 16) |
                            (uint32_t(d[pos + 2]) << 8) | uint32_t(d[pos + 3]);
-            if (pos + 12 + len > n) break;
+            if (len > n - pos - 12) break;
             if (std::memcmp(d + pos + 4, "pHYs", 4) == 0 && len == 9) {
                 uint32_t ppux = (uint32_t(d[pos + 8]) << 24) | (uint32_t(d[pos + 9]) << 16) |
                                 (uint32_t(d[pos + 10]) << 8) | uint32_t(d[pos + 11]);
@@ -161,9 +161,11 @@ inline bool write_png_1bit(
     std::ofstream f(out_path, std::ios::binary);
     if (!f) return false;
     f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    return f.good();
+    f.close();
+    return !f.fail();
 }
 
+/* Raw-PBM (P4) vorerst auskommentiert (kaum praktischer Nutzen, wird spaeter entfernt)
 // Schreibt Raw-PBM (P4: 1 = Schwarz, 0 = Weiss -> Invertierung noetig)
 inline bool write_pbm_1bit(
     const std::filesystem::path& out_path,
@@ -185,5 +187,6 @@ inline bool write_pbm_1bit(
     }
     return f.good();
 }
+*/
 
 } // namespace sd

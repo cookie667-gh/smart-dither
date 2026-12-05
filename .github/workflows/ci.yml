@@ -79,10 +79,60 @@ jobs:
                   assert os.path.isfile(os.path.join(td, f"mp_p{idx:03d}_sa.png"))
 
               def_tif = os.path.join(td, "deflate.tif")
-              out_pbm = os.path.join(td, "deflate.pbm")
+              out_def_png = os.path.join(td, "deflate.png")
               p2.save(def_tif, compression="tiff_adobe_deflate", dpi=(300, 300))
-              subprocess.run([exe, def_tif, out_pbm, "--sa"], check=True)
-              assert os.path.isfile(out_pbm) and os.path.getsize(out_pbm) > 100
+              subprocess.run([exe, def_tif, out_def_png, "--sa"], check=True)
+              with Image.open(out_def_png) as im:
+                  assert im.mode == "1" and im.size == (200, 300), f"Unexpected Deflate PNG output: {im.mode}, {im.size}"
+
+              # 1-Bit Fast-Path (0-bit diff)
+              bin_in = os.path.join(td, "bin_in.png")
+              bin_out = os.path.join(td, "bin_out.png")
+              p1.save(bin_in, dpi=(300, 300))
+              subprocess.run([exe, bin_in, bin_out], check=True)
+              with Image.open(bin_in) as i1, Image.open(bin_out) as i2:
+                  assert np.array_equal(np.asarray(i1), np.asarray(i2)), "1-Bit Fast-Path mismatch"
+
+              # --deskew regression test: +3 deg tilted bars must become horizontal
+              skew_img = np.full((400, 400), 255, dtype=np.uint8)
+              tan3 = np.tan(np.deg2rad(3.0))
+              for by in (80, 120, 160, 200, 240, 280, 320):
+                  for x in range(40, 360):
+                      yc = int(round(by + (x - 200) * tan3))
+                      skew_img[max(0, yc - 2):min(400, yc + 3), x] = 0
+              skew_in = os.path.join(td, "skew_in.png")
+              skew_out = os.path.join(td, "skew_out.png")
+              Image.fromarray(skew_img).save(skew_in, dpi=(300, 300))
+              subprocess.run([exe, skew_in, skew_out, "--deskew"], check=True)
+              with Image.open(skew_out) as im:
+                  arr = np.asarray(im)
+                  yl = np.mean(np.where(~arr[175:225, 80])[0]) + 175
+                  yr = np.mean(np.where(~arr[175:225, 320])[0]) + 175
+                  assert abs(yr - yl) < 3.0, f"Deskew failed: yl={yl}, yr={yr}"
+
+              # --clean-borders + dither modes (--fs, --burkes, --bayer4, --fit-a4)
+              cb_img = np.full((500, 400), 255, dtype=np.uint8)
+              cb_img[:12, :] = 0; cb_img[-12:, :] = 0; cb_img[:, :12] = 0; cb_img[:, -12:] = 0
+              cb_img[150:350, 120:280] = 60
+              cb_in = os.path.join(td, "cb_in.png")
+              cb_out = os.path.join(td, "cb_out.png")
+              Image.fromarray(cb_img).save(cb_in, dpi=(300, 300))
+              subprocess.run([exe, cb_in, cb_out, "--clean-borders"], check=True)
+              with Image.open(cb_out) as im:
+                  arr = np.asarray(im)
+                  assert np.all(arr[:5, :]), "Outer dark border not cleaned"
+                  assert np.any(~arr[180:320, 140:260]), "Center content missing after clean-borders"
+
+              for flag in ("--fs", "--burkes", "--bayer4"):
+                  m_out = os.path.join(td, f"mode_{flag[2:]}.png")
+                  subprocess.run([exe, in_png, m_out, flag], check=True)
+                  with Image.open(m_out) as im:
+                      assert im.mode == "1" and im.size == (400, 500)
+
+              fit_out = os.path.join(td, "fit_a4.png")
+              subprocess.run([exe, in_png, fit_out, "--fit-a4"], check=True)
+              with Image.open(fit_out) as im:
+                  assert im.mode == "1" and im.size == (2480, 3508)
 
               fdir = os.path.join(td, "scans")
               os.makedirs(fdir)

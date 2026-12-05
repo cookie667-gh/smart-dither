@@ -57,6 +57,42 @@ struct Jbig2Lib {
     FnFreeBuf   free_buffer = nullptr;
     FnFreePdf   free_pdf_output = nullptr;
 
+    Jbig2Lib() = default;
+    Jbig2Lib(const Jbig2Lib&) = delete;
+    Jbig2Lib& operator=(const Jbig2Lib&) = delete;
+    Jbig2Lib(Jbig2Lib&& o) noexcept
+        : handle(o.handle), loaded_path(std::move(o.loaded_path)),
+          encode_1bpp(o.encode_1bpp), encode_multipage(o.encode_multipage),
+          encode_pdf(o.encode_pdf), free_buffer(o.free_buffer), free_pdf_output(o.free_pdf_output) {
+        o.handle = nullptr;
+    }
+    Jbig2Lib& operator=(Jbig2Lib&& o) noexcept {
+        if (this != &o) {
+            unload();
+            handle = o.handle; loaded_path = std::move(o.loaded_path);
+            encode_1bpp = o.encode_1bpp; encode_multipage = o.encode_multipage;
+            encode_pdf = o.encode_pdf; free_buffer = o.free_buffer; free_pdf_output = o.free_pdf_output;
+            o.handle = nullptr;
+        }
+        return *this;
+    }
+    ~Jbig2Lib() { unload(); }
+
+    void unload() {
+        if (!handle) return;
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(handle));
+#else
+        dlclose(handle);
+#endif
+        handle = nullptr;
+        encode_1bpp = nullptr;
+        encode_multipage = nullptr;
+        encode_pdf = nullptr;
+        free_buffer = nullptr;
+        free_pdf_output = nullptr;
+    }
+
     bool load(const std::filesystem::path& exe_dir) {
         if (handle) return true;
         std::vector<std::filesystem::path> cands;
@@ -71,7 +107,8 @@ struct Jbig2Lib {
         cands.emplace_back(exe_dir / "libjbig2.so");
 #endif
         for (const auto& p : cands) {
-            if (!std::filesystem::is_regular_file(p)) continue;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(p, ec)) continue;
 #ifdef _WIN32
             HMODULE h = LoadLibraryW(p.c_str());
             if (!h) continue;
@@ -111,7 +148,10 @@ inline bool write_jbig2_pdf(
     const Jbig2PdfOutput& pdf_out,
     size_t* out_bytes = nullptr
 ) {
-    if (pdf_out.page_count != pages.size() || !pdf_out.page_bufs || !pdf_out.page_sizes) return false;
+    if (pages.empty() || pdf_out.page_count != pages.size() || !pdf_out.page_bufs || !pdf_out.page_sizes) return false;
+    for (uint32_t i = 0; i < pdf_out.page_count; ++i) {
+        if (!pdf_out.page_bufs[i] || pdf_out.page_sizes[i] == 0) return false;
+    }
     size_t est_bytes = 2048 + pdf_out.globals_size + static_cast<size_t>(pdf_out.page_count) * 512;
     for (uint32_t i = 0; i < pdf_out.page_count; ++i) est_bytes += pdf_out.page_sizes[i];
     std::string buf;
@@ -215,8 +255,9 @@ inline bool write_jbig2_pdf(
     std::ofstream ofs(out_path, std::ios::binary);
     if (!ofs) return false;
     ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    ofs.close();
     if (out_bytes) *out_bytes = buf.size();
-    return ofs.good();
+    return !ofs.fail();
 }
 
 } // namespace sd

@@ -6,7 +6,7 @@
 
 ---
 
-## Key Features (v8.0.1)
+## Key Features (v8.1.0)
 
 | Feature | Details |
 |---|---|
@@ -15,7 +15,8 @@
 | **High-Quality (`--hq`)** | 2-pass Constrained Direct Binary Search (DBS) with lossless row-skipping on text/white space |
 | **1-Bit Fast-Path** | Automatically detects pre-binarized scans and bypasses RLSA/dithering (0-bit diff, ~10× speedup) |
 | **Broad Input Support** | PNG, JPEG, BMP, TGA, PNM, **Single- & Multi-Page TIFF** (Raw, PackBits, LZW, Deflate), and **direct folder input** with natural sorting |
-| **Direct Export Formats** | True 1-bit PNG (with `pHYs` DPI), Raw PBM, Single/Multi-Page `.jb2`, and Multi-Page `.pdf` (via optional `jbig2_wic.dll` / `libjbig2.so` from [jbig2-tools](https://github.com/cookie667-gh/jbig2-tools)) |
+| **Direct Export Formats** | True 1-bit PNG (with `pHYs` DPI), Single/Multi-Page `.jb2`, and Multi-Page `.pdf` (via optional `jbig2_wic.dll` / `libjbig2.so` from [jbig2-tools](https://github.com/cookie667-gh/jbig2-tools)) |
+| **Document Preprocessing** | `--deskew` (+-5 deg straightening) and `--clean-borders` (removes scan borders, hole punches, and corner staples) |
 | **Automatic A4 PDF Fitting** | Automatically enabled for `.pdf` output (`--no-fit` to disable): centers pages <= A4 at native DPI with white borders; downscales oversized pages in 8-bit Catmull-Rom prior to dithering |
 
 ---
@@ -40,7 +41,9 @@ smart-dither photo_page.png out_hq.png --hq
 
 | Option | Description |
 |---|---|
-| `-o, --output <path>` | Explicit output file path (`.png`, `.pbm`, `.jb2`, `.pdf`) |
+| `-o, --output <path>` | Explicit output file path (`.png`, `.jb2`, `.pdf`) |
+| `--deskew` | Straighten pages (+-5 deg, projection variance + confidence check) |
+| `--clean-borders` | Clean borders, hole punches and staples (whiteout outside content box) |
 | `--hq` | High-quality 2-pass Constrained DBS refinement |
 | `--fs` | Classic Floyd-Steinberg dithering |
 | `--burkes` | Burkes error diffusion |
@@ -64,7 +67,7 @@ For `.jb2` and `.pdf` export, `smart-dither` dynamically loads `jbig2_wic.dll` (
 | 2 | `C:\Program Files\JBIG2-WIC\jbig2_wic.dll` (Windows) or `/usr/local/lib/libjbig2.so` (Linux) |
 | 3 | Same directory as the `smart-dither` binary |
 
-PNG and PBM exports work completely standalone without any external DLL/SO.
+PNG exports work completely standalone without any external DLL/SO.
 
 ---
 

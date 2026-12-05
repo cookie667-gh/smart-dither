@@ -1,8 +1,10 @@
 #pragma once
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "stb_image.h"
@@ -163,9 +165,14 @@ inline bool decode_tiff_pages(const std::vector<uint8_t>& bytes, std::vector<Dec
     if (!is_tiff_bytes(bytes)) { err = "Keine gueltige Classic-TIFF-Datei."; return false; }
     detail::TiffReader tr{ bytes.data(), bytes.size(), bytes[0] == 'I' };
     uint32_t ifd_off = tr.u32(4);
+    std::unordered_set<uint32_t> visited_ifds;
     int guard = 0;
 
     while (ifd_off != 0 && ifd_off + 2 <= tr.n && ++guard <= 20000) {
+        if (!visited_ifds.insert(ifd_off).second) {
+            err = "TIFF: Zyklischer IFD-Zeiger erkannt.";
+            return false;
+        }
         uint16_t num_entries = tr.u16(ifd_off);
         size_t pos = static_cast<size_t>(ifd_off) + 2;
         if (pos + size_t(num_entries) * 12 + 4 > tr.n) { err = "Beschaedigter TIFF-IFD."; return false; }
@@ -209,10 +216,29 @@ inline bool decode_tiff_pages(const std::vector<uint8_t>& bytes, std::vector<Dec
             err = "TIFF: Fehlende Dimensionen oder Strips (Tiled-TIFF nicht unterstuetzt).";
             return false;
         }
+        if (w > static_cast<uint32_t>(INT_MAX) || h > static_cast<uint32_t>(INT_MAX) ||
+            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > (512ULL << 20)) {
+            err = "TIFF: Ungueltige oder zu grosse Bilddimensionen.";
+            return false;
+        }
+        if (spp == 0) {
+            err = "TIFF: Ungueltige SamplesPerPixel (0).";
+            return false;
+        }
         if (planar != 1) { err = "TIFF: PlanarConfiguration != 1 nicht unterstuetzt."; return false; }
         uint32_t bit_depth = bps.empty() ? 1u : bps[0];
         if (bit_depth != 1 && bit_depth != 8) {
             err = "TIFF: Nur 1-Bit und 8-Bit pro Kanal unterstuetzt.";
+            return false;
+        }
+        for (size_t bi = 1; bi < bps.size(); ++bi) {
+            if (bps[bi] != bit_depth) {
+                err = "TIFF: Unterschiedliche BitsPerSample pro Kanal nicht unterstuetzt.";
+                return false;
+            }
+        }
+        if (photo == 3 && colormap.size() < 3) {
+            err = "TIFF: Beschaedigte Palette (ColorMap zu klein).";
             return false;
         }
         if (rows_per_strip == 0 || rows_per_strip > h) rows_per_strip = h;
@@ -251,6 +277,9 @@ inline bool decode_tiff_pages(const std::vector<uint8_t>& bytes, std::vector<Dec
                     err = "TIFF: LZW-Dekompression fehlgeschlagen."; return false;
                 }
             } else if (comp == 8 || comp == 32946) {
+                if (scnt > static_cast<size_t>(INT_MAX) || expect > static_cast<size_t>(INT_MAX)) {
+                    err = "TIFF: Deflate-Strip zu gross."; return false;
+                }
                 int zout = 0;
                 char* dec = stbi_zlib_decode_malloc_guesssize_headerflag(
                     reinterpret_cast<const char*>(sptr), static_cast<int>(scnt), static_cast<int>(expect), &zout, 1);

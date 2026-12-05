@@ -28,6 +28,7 @@ dist/
 *.bmp
 Corpus*/
 corpus_ext/
+Test/
 bench_corpus100.py
 build_corpus100_gray.py
 

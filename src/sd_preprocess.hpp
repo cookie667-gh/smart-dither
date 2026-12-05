@@ -20,6 +20,9 @@ static inline bool deskew_gray(
     std::vector<uint8_t>& gray, int& w, int& h, int max_bands,
     double* out_deg = nullptr, double* out_conf = nullptr
 ) {
+    if (w < 4 || h < 4 || gray.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) {
+        return false;
+    }
     const int s = 4;
     const int dw = std::max(1, w / s);
     const int dh = std::max(1, h / s);
@@ -130,7 +133,9 @@ static inline bool deskew_gray(
         return false;
     }
 
-    const double rad = -best_f * 3.14159265358979323846 / 180.0;
+    // score_angle uses yf = y - xs * tan(deg); positive deg tilts downward to the right,
+    // so inverse-mapping must sample along +best_f to straighten the line horizontally.
+    const double rad = best_f * 3.14159265358979323846 / 180.0;
     const double cos_a = std::cos(rad);
     const double sin_a = std::sin(rad);
     const double cx = w * 0.5;
@@ -170,15 +175,43 @@ static inline bool deskew_gray(
 // ============================================================================
 // 2. CLEAN BORDERS (V5: Lokaler Kontrast, Seedfill, Locher/Klammer, Whiteout)
 // ============================================================================
+static inline void sliding_max_1d_u8(const uint8_t* src, uint8_t* dst, int len, int stride, int rad, std::vector<int>& dq) {
+    if (len <= 0) return;
+    dq.resize(static_cast<size_t>(len));
+    int head = 0, tail = 0;
+    const int prime_end = std::min(len, rad);
+    for (int j = 0; j < prime_end; ++j) {
+        uint8_t v = src[static_cast<size_t>(j) * stride];
+        while (tail > head && src[static_cast<size_t>(dq[tail - 1]) * stride] <= v) --tail;
+        dq[tail++] = j;
+    }
+    for (int i = 0; i < len; ++i) {
+        int r_idx = i + rad;
+        if (r_idx < len) {
+            uint8_t v = src[static_cast<size_t>(r_idx) * stride];
+            while (tail > head && src[static_cast<size_t>(dq[tail - 1]) * stride] <= v) --tail;
+            dq[tail++] = r_idx;
+        }
+        int l_bound = i - rad;
+        if (head < tail && dq[head] < l_bound) ++head;
+        dst[static_cast<size_t>(i) * stride] = src[static_cast<size_t>(dq[head]) * stride];
+    }
+}
+
 static inline bool clean_borders_gray(
-    std::vector<uint8_t>& gray, int w, int h, float dpi_x, float dpi_y
+    std::vector<uint8_t>& gray, int w, int h, float dpi_x, float dpi_y, int max_bands = 1
 ) {
+    if (w < 4 || h < 4 || gray.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) {
+        return false;
+    }
     const float dx = (dpi_x > 1.0f) ? dpi_x : 300.0f;
     const float dy = (dpi_y > 1.0f) ? dpi_y : dx;
     const int s = 4;
     const int dw = std::max(1, w / s);
     const int dh = std::max(1, h / s);
-    const float px_mm = (dx / s) / 25.4f;
+    const float px_mm_x = (dx / s) / 25.4f;
+    const float px_mm_y = (dy / s) / 25.4f;
+    const float px_mm_area = px_mm_x * px_mm_y;
 
     std::vector<uint8_t> s_min(static_cast<size_t>(dw) * dh);
     std::vector<uint8_t> s_mean(static_cast<size_t>(dw) * dh);
@@ -199,24 +232,27 @@ static inline bool clean_borders_gray(
         }
     }
 
-    const int win = std::max(9, static_cast<int>(std::lround(14.0f * px_mm))) | 1;
-    const int rad = win / 2;
+    const int win_x = std::max(9, static_cast<int>(std::lround(14.0f * px_mm_x))) | 1;
+    const int win_y = std::max(9, static_cast<int>(std::lround(14.0f * px_mm_y))) | 1;
+    const int rad_x = win_x / 2;
+    const int rad_y = win_y / 2;
+    const int nthr = resolve_threads(max_bands);
+    std::vector<uint8_t> bg_tmp(static_cast<size_t>(dw) * dh);
     std::vector<uint8_t> local_bg(static_cast<size_t>(dw) * dh);
 
-    for (int y = 0; y < dh; ++y) {
-        int y0 = std::max(0, y - rad), y1 = std::min(dh - 1, y + rad);
-        for (int x = 0; x < dw; ++x) {
-            int x0 = std::max(0, x - rad), x1 = std::min(dw - 1, x + rad);
-            uint8_t mx_val = 0;
-            for (int sy = y0; sy <= y1; sy += 2) {
-                const uint8_t* r = s_mean.data() + static_cast<size_t>(sy) * dw;
-                for (int sx = x0; sx <= x1; sx += 2) {
-                    if (r[sx] > mx_val) mx_val = r[sx];
-                }
-            }
-            local_bg[static_cast<size_t>(y) * dw + x] = mx_val;
+    parallel_for_rows(dh, nthr, [&](int y0, int y1) {
+        std::vector<int> dq;
+        for (int y = y0; y < y1; ++y) {
+            const size_t off = static_cast<size_t>(y) * dw;
+            sliding_max_1d_u8(s_mean.data() + off, bg_tmp.data() + off, dw, 1, rad_x, dq);
         }
-    }
+    });
+    parallel_for_rows(dw, nthr, [&](int x0, int x1) {
+        std::vector<int> dq;
+        for (int x = x0; x < x1; ++x) {
+            sliding_max_1d_u8(bg_tmp.data() + x, local_bg.data() + x, dh, dw, rad_y, dq);
+        }
+    });
 
     std::vector<uint8_t> dark(static_cast<size_t>(dw) * dh, 0);
     std::vector<uint8_t> dark_solid(static_cast<size_t>(dw) * dh, 0);
@@ -285,8 +321,10 @@ static inline bool clean_borders_gray(
 
     std::fill(lbl.begin(), lbl.end(), 0);
     cur_label = 0;
-    const float p_zone = 22.0f * px_mm;
-    const float c_zone = 24.0f * px_mm;
+    const float p_zone_x = 22.0f * px_mm_x;
+    const float p_zone_y = 22.0f * px_mm_y;
+    const float c_zone_x = 24.0f * px_mm_x;
+    const float c_zone_y = 24.0f * px_mm_y;
 
     for (int y = 0; y < dh; ++y) {
         for (int x = 0; x < dw; ++x) {
@@ -314,20 +352,21 @@ static inline bool clean_borders_gray(
                 }
                 int area = static_cast<int>(q.size());
                 if (area >= 4) {
-                    float cw_m = (max_x - min_x + 1) / px_mm;
-                    float ch_m = (max_y - min_y + 1) / px_mm;
-                    float area_mm2 = area / (px_mm * px_mm);
-                    float fill = static_cast<float>(area) / ((max_x - min_x + 1) * (max_y - min_y + 1));
-                    float aspect = static_cast<float>(max_x - min_x + 1) / std::max(1, max_y - min_y + 1);
+                    float cw_m = (max_x - min_x + 1) / px_mm_x;
+                    float ch_m = (max_y - min_y + 1) / px_mm_y;
+                    float area_mm2 = area / px_mm_area;
+                    double bbox_area = static_cast<double>(max_x - min_x + 1) * static_cast<double>(max_y - min_y + 1);
+                    float fill = static_cast<float>(area / bbox_area);
+                    float aspect = cw_m / std::max(0.01f, ch_m);
                     float cy_rel = (min_y + max_y) * 0.5f / dh;
                     float cx_rel = (min_x + max_x) * 0.5f / dw;
 
-                    bool in_punch_lr = ((max_x < p_zone) || (dw - 1 - min_x < p_zone)) && (cy_rel >= 0.12f && cy_rel <= 0.88f);
-                    bool in_punch_top = (max_y < p_zone) && (cx_rel >= 0.20f && cx_rel <= 0.80f);
-                    bool in_corner = ((max_x < c_zone && max_y < c_zone) ||
-                                      (dw - 1 - min_x < c_zone && max_y < c_zone) ||
-                                      (max_x < c_zone && dh - 1 - min_y < c_zone) ||
-                                      (dw - 1 - min_x < c_zone && dh - 1 - min_y < c_zone));
+                    bool in_punch_lr = ((max_x < p_zone_x) || (dw - 1 - min_x < p_zone_x)) && (cy_rel >= 0.12f && cy_rel <= 0.88f);
+                    bool in_punch_top = (max_y < p_zone_y) && (cx_rel >= 0.20f && cx_rel <= 0.80f);
+                    bool in_corner = ((max_x < c_zone_x && max_y < c_zone_y) ||
+                                      (dw - 1 - min_x < c_zone_x && max_y < c_zone_y) ||
+                                      (max_x < c_zone_x && dh - 1 - min_y < c_zone_y) ||
+                                      (dw - 1 - min_x < c_zone_x && dh - 1 - min_y < c_zone_y));
 
                     bool is_punch = (in_punch_lr || in_punch_top) && (cw_m >= 3.5f && cw_m <= 10.5f) &&
                                     (ch_m >= 3.5f && ch_m <= 10.5f) && (aspect >= 0.60f && aspect <= 1.70f) && (fill >= 0.50f);
@@ -342,8 +381,8 @@ static inline bool clean_borders_gray(
         }
     }
 
-    const int kh = std::max(3, static_cast<int>(std::lround(6.0f * px_mm))) | 1;
-    const int kv = std::max(3, static_cast<int>(std::lround(3.0f * px_mm))) | 1;
+    const int kh = std::max(3, static_cast<int>(std::lround(6.0f * px_mm_x))) | 1;
+    const int kv = std::max(3, static_cast<int>(std::lround(3.0f * px_mm_y))) | 1;
     const int rh = kh / 2, rv = kv / 2;
 
     std::vector<uint8_t> closed_h(static_cast<size_t>(dw) * dh, 0);
@@ -371,7 +410,8 @@ static inline bool clean_borders_gray(
 
     std::fill(lbl.begin(), lbl.end(), 0);
     cur_label = 0;
-    const float speck_zone = 12.0f * px_mm;
+    const float speck_zone_x = 12.0f * px_mm_x;
+    const float speck_zone_y = 12.0f * px_mm_y;
     int kx0 = dw, ky0 = dh, kx1 = 0, ky1 = 0;
     bool kept_any = false;
 
@@ -399,10 +439,10 @@ static inline bool clean_borders_gray(
                         }
                     }
                 }
-                float cw_m = (max_x - min_x + 1) / px_mm;
-                float ch_m = (max_y - min_y + 1) / px_mm;
-                bool in_outer_12 = (max_x < speck_zone) || (dw - 1 - min_x < speck_zone) ||
-                                  (max_y < speck_zone) || (dh - 1 - min_y < speck_zone);
+                float cw_m = (max_x - min_x + 1) / px_mm_x;
+                float ch_m = (max_y - min_y + 1) / px_mm_y;
+                bool in_outer_12 = (max_x < speck_zone_x) || (dw - 1 - min_x < speck_zone_x) ||
+                                  (max_y < speck_zone_y) || (dh - 1 - min_y < speck_zone_y);
 
                 if (!(in_outer_12 && std::max(cw_m, ch_m) < 1.2f)) {
                     kept_any = true;
@@ -415,11 +455,12 @@ static inline bool clean_borders_gray(
     }
     if (!kept_any) return false;
 
-    const int pad = static_cast<int>(std::lround(3.5f * px_mm));
-    const int bx0 = std::max(0, (kx0 - pad) * s);
-    const int by0 = std::max(0, (ky0 - pad) * s);
-    const int bx1 = std::min(w, (kx1 + 1 + pad) * s);
-    const int by1 = std::min(h, (ky1 + 1 + pad) * s);
+    const int pad_x = static_cast<int>(std::lround(3.5f * px_mm_x));
+    const int pad_y = static_cast<int>(std::lround(3.5f * px_mm_y));
+    const int bx0 = std::max(0, (kx0 - pad_x) * s);
+    const int by0 = std::max(0, (ky0 - pad_y) * s);
+    const int bx1 = std::min(w, (kx1 + 1 + pad_x) * s);
+    const int by1 = std::min(h, (ky1 + 1 + pad_y) * s);
 
     double area_frac = (static_cast<double>(bx1 - bx0) * (by1 - by0)) / (static_cast<double>(w) * h);
     if (area_frac < 0.05) return false;

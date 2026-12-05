@@ -1,15 +1,15 @@
-/* smartdither_c.c - Version v7.4.1
- * All-in-One OpenMP Pipeline (MSVC OpenMP 2.0 compatible):
- *   1) build_rlsa_mask(): Single-Scratch-Block + Run-Length 4-Conn CCL + Symmetric Fast-Path Gaussian
- *   2) process_pipeline(): uint8 Input, Direct Half-Res Masking, Integer-Text-De-Aliasing,
+/* smartdither_core.cpp - Version v8.1.0
+ * All-in-One C++20 Pipeline:
+ *   1) sd_build_rlsa_mask(): Single-Scratch-Block + Run-Length 4-Conn CCL + Symmetric Fast-Path Gaussian
+ *   2) sd_process_pipeline(): uint8 Input, Direct Half-Res Masking, Integer-Text-De-Aliasing,
  *      Sign-Aware Laplace Bilateral SF4 (--sa), 4x4 Ordered Bayer (--bayer4, optimal for JBIG2 Halftone),
- *      Optional 2-Pass Constrained 9x9 DBS (--hq) with Lossless Row-Skip,
- *      12-Row Band Warmup, Direct 1-Bit MSB-First Packing & Edge-Cleaner.
+ *      FS / Burkes, Optional 2-Pass Constrained 9x9 DBS (--hq) with Lossless Row-Skip,
+ *      12-Row Band Warmup & Direct 1-Bit MSB-First Packing.
  */
 #include "smartdither_c_api.h"
 #include "sd_parallel.hpp"
 #include <atomic>
-#include <barrier>
+#include <climits>
 #include <mutex>
 #include <cmath>
 #include <cstdint>
@@ -18,12 +18,6 @@
 #include <algorithm>
 
 
-static const int OSTRO_LEVELS[9] = {0, 32, 64, 96, 128, 160, 192, 224, 255};
-static const int OSTRO_W[9][3] = {
-    {13, 0, 5}, {13, 1, 5}, {11, 2, 5}, {7, 3, 5}, {7, 4, 5},
-    {7, 3, 5},  {11, 2, 5}, {13, 1, 5}, {13, 0, 5}
-};
-
 static const float BAYER4[4][4] = {
     { 0.5f / 16.0f,  8.5f / 16.0f,  2.5f / 16.0f, 10.5f / 16.0f},
     {12.5f / 16.0f,  4.5f / 16.0f, 14.5f / 16.0f,  6.5f / 16.0f},
@@ -31,42 +25,13 @@ static const float BAYER4[4][4] = {
     {15.5f / 16.0f,  7.5f / 16.0f, 13.5f / 16.0f,  5.5f / 16.0f}
 };
 
-static float OSTRO_LUT[256][3];
-static float ZHOU_LUT[256][3];
 static float SIGN_LUT_POS[511];
 static float SIGN_LUT_NEG[511];
 static float DBS_C[9][9];
 static float DBS_G1D[5];
 
 static void init_luts(void) {
-    int v, i, d, x, dy, dx;
-    for (v = 0; v < 256; v++) {
-        int idx = 0;
-        for (i = 0; i < 8; i++) {
-            if (v >= OSTRO_LEVELS[i] && v <= OSTRO_LEVELS[i + 1]) {
-                idx = i;
-                break;
-            }
-        }
-        float t = (float)(v - OSTRO_LEVELS[idx]) / (float)(OSTRO_LEVELS[idx + 1] - OSTRO_LEVELS[idx]);
-        float w1 = (1.0f - t) * OSTRO_W[idx][0] + t * OSTRO_W[idx + 1][0];
-        float w2 = (1.0f - t) * OSTRO_W[idx][1] + t * OSTRO_W[idx + 1][1];
-        float w3 = (1.0f - t) * OSTRO_W[idx][2] + t * OSTRO_W[idx + 1][2];
-        float sum = w1 + w2 + w3;
-        if (sum < 1e-5f) sum = 1.0f;
-        OSTRO_LUT[v][0] = w1 / sum;
-        OSTRO_LUT[v][1] = w2 / sum;
-        OSTRO_LUT[v][2] = w3 / sum;
-
-        float b = (float)v / 255.0f;
-        float zw1 = 7.0f - 1.5f * b;
-        float zw2 = 3.0f + 1.5f * b;
-        float zw3 = 5.0f;
-        float zsum = zw1 + zw2 + zw3;
-        ZHOU_LUT[v][0] = zw1 / zsum;
-        ZHOU_LUT[v][1] = zw2 / zsum;
-        ZHOU_LUT[v][2] = zw3 / zsum;
-    }
+    int i, d, x, dy, dx;
 
     for (d = -255; d <= 255; d++) {
         float dn = (float)d / 255.0f;
@@ -277,16 +242,18 @@ typedef struct {
     int lbl;
 } RlRun;
 
-static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w) {
-    int max_runs_row = (w + 1) / 2 + 2;
-    RlRun* prev_runs = (RlRun*)malloc((size_t)max_runs_row * sizeof(RlRun));
-    RlRun* curr_runs = (RlRun*)malloc((size_t)max_runs_row * sizeof(RlRun));
-    int max_lbl = (int)(((size_t)h * w) / 4) + 64;
+static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w, int nthr) {
+    if (h <= 0 || w <= 0) return 0;
+    size_t max_runs_row = (size_t)w / 2 + 3;
+    RlRun* prev_runs = (RlRun*)malloc(max_runs_row * sizeof(RlRun));
+    RlRun* curr_runs = (RlRun*)malloc(max_runs_row * sizeof(RlRun));
+    size_t max_lbl = ((size_t)h * (size_t)w) / 4 + 64;
     if (max_lbl < 1024) max_lbl = 1024;
-    int* parent = (int*)malloc((size_t)max_lbl * sizeof(int));
+    if (max_lbl > (size_t)INT_MAX) max_lbl = (size_t)INT_MAX;
+    int* parent = (int*)malloc(max_lbl * sizeof(int));
     if (!prev_runs || !curr_runs || !parent) {
         free(prev_runs); free(curr_runs); free(parent);
-        return 0;
+        return -1;
     }
 
     parent[0] = 0;
@@ -333,10 +300,14 @@ static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w) {
                 q++;
             }
             if (lbl == 0) {
-                if (next_lbl >= max_lbl) {
-                    int new_cap = max_lbl * 2;
-                    int* np = (int*)realloc(parent, (size_t)new_cap * sizeof(int));
-                    if (!np) { free(prev_runs); free(curr_runs); free(parent); return 0; }
+                if ((size_t)next_lbl >= max_lbl) {
+                    if (max_lbl >= (size_t)INT_MAX) {
+                        free(prev_runs); free(curr_runs); free(parent);
+                        return -1;
+                    }
+                    size_t new_cap = (max_lbl > (size_t)INT_MAX / 2) ? (size_t)INT_MAX : (max_lbl * 2);
+                    int* np = (int*)realloc(parent, new_cap * sizeof(int));
+                    if (!np) { free(prev_runs); free(curr_runs); free(parent); return -1; }
                     parent = np;
                     max_lbl = new_cap;
                 }
@@ -355,7 +326,7 @@ static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w) {
     }
 
     int* remap = (int*)calloc((size_t)next_lbl, sizeof(int));
-    if (!remap) { free(prev_runs); free(curr_runs); free(parent); return 0; }
+    if (!remap) { free(prev_runs); free(curr_runs); free(parent); return -1; }
     int num_comp = 0;
     for (int i = 1; i < next_lbl; i++) {
         int r = uf_find(parent, i);
@@ -363,14 +334,14 @@ static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w) {
         remap[i] = remap[r];
     }
 
-sd::parallel_for_rows(h, sd::resolve_threads(0), [&](int _r0, int _r1) {
+    sd::parallel_for_rows(h, nthr, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
-        int32_t* lr = labels + (size_t)y * w;
-        for (int x = 0; x < w; x++) {
-            int id = lr[x];
-            if (id) lr[x] = remap[id];
+            int32_t* lr = labels + (size_t)y * w;
+            for (int x = 0; x < w; x++) {
+                int id = lr[x];
+                if (id) lr[x] = remap[id];
+            }
         }
-    }
     });
 
     free(remap);
@@ -381,10 +352,9 @@ sd::parallel_for_rows(h, sd::resolve_threads(0), [&](int _r0, int _r1) {
 }
 
 extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half_out, int width, int height, float p_white_inv, int scale_factor, int max_threads) {
+    if (!img_u8 || !tm_half_out || width <= 0 || height <= 0) return -1;
 
     int nthr = sd::resolve_threads(max_threads);
-
-
     uint8_t* out_tm = tm_half_out;
     int s = (scale_factor < 1) ? 1 : scale_factor;
     int hh = (height + 1) / 2;
@@ -394,8 +364,6 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
     size_t nh = (size_t)hh * hw;
     size_t nq = (size_t)qh * qw;
 
-    
-
     size_t sz_f32_h = align64(nh * sizeof(float));
     size_t sz_i32_h = align64(nh * sizeof(int32_t));
     size_t sz_i32_q = align64(nq * sizeof(int32_t));
@@ -404,26 +372,30 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
 
     size_t total_bytes = 3 * sz_f32_h + sz_i32_h + sz_i32_q + 6 * sz_u8_h + 3 * sz_u8_q;
     uint8_t* arena = (uint8_t*)malloc(total_bytes);
+    if (!arena) {
+        memset(out_tm, 0, nh);
+        return -1;
+    }
 
-    if (arena) {
-        uint8_t* ptr = arena;
-        float*   img_h    = (float*)ptr;   ptr += sz_f32_h;
-        float*   local_bg = (float*)ptr;   ptr += sz_f32_h;
-        float*   gauss_tm = (float*)ptr;   ptr += sz_f32_h;
-        int32_t* lbl_h    = (int32_t*)ptr; ptr += sz_i32_h;
-        int32_t* lbl_q    = (int32_t*)ptr; ptr += sz_i32_q;
-        uint8_t* ht_h     = ptr;           ptr += sz_u8_h;
-        uint8_t* body_h   = ptr;           ptr += sz_u8_h;
-        uint8_t* core_h   = ptr;           ptr += sz_u8_h;
-        uint8_t* char_h   = ptr;           ptr += sz_u8_h;
-        uint8_t* stand_h  = ptr;           ptr += sz_u8_h;
-        uint8_t* tmp_h    = ptr;           ptr += sz_u8_h;
-        uint8_t* buf_q1   = ptr;           ptr += sz_u8_q;
-        uint8_t* buf_q2   = ptr;           ptr += sz_u8_q;
-        uint8_t* dom_q    = ptr;
+    int rc = 0;
+    uint8_t* ptr = arena;
+    float*   img_h    = (float*)ptr;   ptr += sz_f32_h;
+    float*   local_bg = (float*)ptr;   ptr += sz_f32_h;
+    float*   gauss_tm = (float*)ptr;   ptr += sz_f32_h;
+    int32_t* lbl_h    = (int32_t*)ptr; ptr += sz_i32_h;
+    int32_t* lbl_q    = (int32_t*)ptr; ptr += sz_i32_q;
+    uint8_t* ht_h     = ptr;           ptr += sz_u8_h;
+    uint8_t* body_h   = ptr;           ptr += sz_u8_h;
+    uint8_t* core_h   = ptr;           ptr += sz_u8_h;
+    uint8_t* char_h   = ptr;           ptr += sz_u8_h;
+    uint8_t* stand_h  = ptr;           ptr += sz_u8_h;
+    uint8_t* tmp_h    = ptr;           ptr += sz_u8_h;
+    uint8_t* buf_q1   = ptr;           ptr += sz_u8_q;
+    uint8_t* buf_q2   = ptr;           ptr += sz_u8_q;
+    uint8_t* dom_q    = ptr;
 
-        float scale_inv = p_white_inv / 255.0f;
-sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
+    float scale_inv = p_white_inv / 255.0f;
+    sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
             const uint8_t* sr = img_u8 + (size_t)(y * 2) * width;
             float* dr = img_h + (size_t)y * hw;
@@ -435,35 +407,43 @@ sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
         }
     });
 
-        for (int y = 0; y < qh; y++) {
-            const float* sr = img_h + (size_t)(y * 2) * hw;
-            uint8_t* mq = buf_q1 + (size_t)y * qw;
-            uint8_t* dq = dom_q  + (size_t)y * qw;
-            for (int x = 0; x < qw; x++) {
-                float v = sr[x * 2];
-                mq[x] = (v > 0.19f && v < 0.86f) ? 1 : 0;
-                dq[x] = (v > 0.04f && v < 0.94f) ? 1 : 0;
-            }
+    for (int y = 0; y < qh; y++) {
+        const float* sr = img_h + (size_t)(y * 2) * hw;
+        uint8_t* mq = buf_q1 + (size_t)y * qw;
+        uint8_t* dq = dom_q  + (size_t)y * qw;
+        for (int x = 0; x < qw; x++) {
+            float v = sr[x * 2];
+            mq[x] = (v > 0.19f && v < 0.86f) ? 1 : 0;
+            dq[x] = (v > 0.04f && v < 0.94f) ? 1 : 0;
         }
-        erode_1d_h(buf_q1, buf_q2, qh, qw, 3 * s, nthr);
-        erode_1d_v(buf_q2, buf_q1, qh, qw, 3 * s, nthr);
+    }
+    erode_1d_h(buf_q1, buf_q2, qh, qw, 3 * s, nthr);
+    erode_1d_v(buf_q2, buf_q1, qh, qw, 3 * s, nthr);
 
-        int n_qcomp = ccl_4conn_rl(dom_q, lbl_q, qh, qw);
-        memset(buf_q2, 0, nq);
-        if (n_qcomp > 0) {
-            uint8_t* has_seed = (uint8_t*)calloc((size_t)n_qcomp + 1, 1);
-            if (has_seed) {
-                for (size_t i = 0; i < nq; i++) {
-                    if (buf_q1[i] && lbl_q[i]) has_seed[lbl_q[i]] = 1;
-                }
-                for (size_t i = 0; i < nq; i++) buf_q2[i] = has_seed[lbl_q[i]];
-                free(has_seed);
-            }
+    int n_qcomp = ccl_4conn_rl(dom_q, lbl_q, qh, qw, nthr);
+    if (n_qcomp < 0) {
+        memset(out_tm, 0, nh);
+        free(arena);
+        return -1;
+    }
+    memset(buf_q2, 0, nq);
+    if (n_qcomp > 0) {
+        uint8_t* has_seed = (uint8_t*)calloc((size_t)n_qcomp + 1, 1);
+        if (!has_seed) {
+            memset(out_tm, 0, nh);
+            free(arena);
+            return -1;
         }
-        dilate_1d_h(buf_q2, buf_q1, qh, qw, 4 * s, nthr);
-        dilate_1d_v(buf_q1, buf_q2, qh, qw, 4 * s, nthr);
+        for (size_t i = 0; i < nq; i++) {
+            if (buf_q1[i] && lbl_q[i]) has_seed[lbl_q[i]] = 1;
+        }
+        for (size_t i = 0; i < nq; i++) buf_q2[i] = has_seed[lbl_q[i]];
+        free(has_seed);
+    }
+    dilate_1d_h(buf_q2, buf_q1, qh, qw, 4 * s, nthr);
+    dilate_1d_v(buf_q1, buf_q2, qh, qw, 4 * s, nthr);
 
-sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
+    sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
             const uint8_t* sq = buf_q2 + (size_t)(y >> 1) * qw;
             uint8_t* dh = ht_h + (size_t)y * hw;
@@ -471,9 +451,9 @@ sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
         }
     });
 
-        gaussian_sep_f32_fast(img_h, gauss_tm, local_bg, hh, hw, 2.5f * (float)s, nthr);
+    gaussian_sep_f32_fast(img_h, gauss_tm, local_bg, hh, hw, 2.5f * (float)s, nthr);
 
-sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
+    sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
             const float* ih = img_h + (size_t)y * hw;
             const float* bg = local_bg + (size_t)y * hw;
@@ -490,63 +470,71 @@ sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
         }
     });
 
-        int n_obj = ccl_4conn_rl(body_h, lbl_h, hh, hw);
-        if (n_obj == 0) {
+    int n_obj = ccl_4conn_rl(body_h, lbl_h, hh, hw, nthr);
+    if (n_obj < 0) {
+        memset(out_tm, 0, nh);
+        free(arena);
+        return -1;
+    }
+    if (n_obj == 0) {
+        memset(out_tm, 0, nh);
+    } else {
+        size_t nc = (size_t)n_obj + 1;
+        uint8_t* has_core = (uint8_t*)calloc(nc, 1);
+        int* areas = (int*)calloc(nc, sizeof(int));
+        int* min_y = (int*)malloc(nc * sizeof(int));
+        int* max_y = (int*)malloc(nc * sizeof(int));
+        int* min_x = (int*)malloc(nc * sizeof(int));
+        int* max_x = (int*)malloc(nc * sizeof(int));
+        uint8_t* keep_c = (uint8_t*)calloc(nc, 1);
+        uint8_t* keep_s = (uint8_t*)calloc(nc, 1);
+
+        if (!has_core || !areas || !min_y || !max_y || !min_x || !max_x || !keep_c || !keep_s) {
             memset(out_tm, 0, nh);
+            rc = -1;
         } else {
-            size_t nc = (size_t)n_obj + 1;
-            uint8_t* has_core = (uint8_t*)calloc(nc, 1);
-            int* areas = (int*)calloc(nc, sizeof(int));
-            int* min_y = (int*)malloc(nc * sizeof(int));
-            int* max_y = (int*)malloc(nc * sizeof(int));
-            int* min_x = (int*)malloc(nc * sizeof(int));
-            int* max_x = (int*)malloc(nc * sizeof(int));
-            uint8_t* keep_c = (uint8_t*)calloc(nc, 1);
-            uint8_t* keep_s = (uint8_t*)calloc(nc, 1);
-
-            if (has_core && areas && min_y && max_y && min_x && max_x && keep_c && keep_s) {
-                for (int i = 0; i <= n_obj; i++) {
-                    min_y[i] = hh; max_y[i] = -1;
-                    min_x[i] = hw; max_x[i] = -1;
-                }
-                for (int y = 0; y < hh; y++) {
-                    const int32_t* lr = lbl_h + (size_t)y * hw;
-                    const uint8_t* cr = core_h + (size_t)y * hw;
-                    for (int x = 0; x < hw; x++) {
-                        int id = lr[x];
-                        if (id) {
-                            areas[id]++;
-                            if (cr[x]) has_core[id] = 1;
-                            if (y < min_y[id]) min_y[id] = y;
-                            if (y > max_y[id]) max_y[id] = y;
-                            if (x < min_x[id]) min_x[id] = x;
-                            if (x > max_x[id]) max_x[id] = x;
-                        }
+            for (int i = 0; i <= n_obj; i++) {
+                min_y[i] = hh; max_y[i] = -1;
+                min_x[i] = hw; max_x[i] = -1;
+            }
+            for (int y = 0; y < hh; y++) {
+                const int32_t* lr = lbl_h + (size_t)y * hw;
+                const uint8_t* cr = core_h + (size_t)y * hw;
+                for (int x = 0; x < hw; x++) {
+                    int id = lr[x];
+                    if (id) {
+                        areas[id]++;
+                        if (cr[x]) has_core[id] = 1;
+                        if (y < min_y[id]) min_y[id] = y;
+                        if (y > max_y[id]) max_y[id] = y;
+                        if (x < min_x[id]) min_x[id] = x;
+                        if (x > max_x[id]) max_x[id] = x;
                     }
                 }
-                int s2 = s * s;
-                int min_a = 2 * s2, max_a = 3800 * s2;
-                int max_dy = 90 * s, max_dx = 200 * s;
-                int sa_min_a = 6 * s2, sa_max_a = 600 * s2;
-                int sa_min_dy = 5 * s, sa_max_dy = 45 * s;
-                int sa_min_dx = 2 * s, sa_max_dx = 45 * s;
+            }
+            int s2 = s * s;
+            int min_a = 2 * s2, max_a = 3800 * s2;
+            int max_dy = 90 * s, max_dx = 200 * s;
+            int sa_min_a = 6 * s2, sa_max_a = 600 * s2;
+            int sa_min_dy = 5 * s, sa_max_dy = 45 * s;
+            int sa_min_dx = 2 * s, sa_max_dx = 45 * s;
 
-                for (int id = 1; id <= n_obj; id++) {
-                    if (!has_core[id]) continue;
-                    int dy = max_y[id] - min_y[id] + 1;
-                    int dx = max_x[id] - min_x[id] + 1;
-                    int area = areas[id];
-                    if (area >= min_a && area <= max_a && dy <= max_dy && dx <= max_dx) {
-                        keep_c[id] = 1;
-                        if (area >= sa_min_a && area <= sa_max_a &&
-                            dy >= sa_min_dy && dy <= sa_max_dy &&
-                            dx >= sa_min_dx && dx <= sa_max_dx) {
-                            keep_s[id] = 1;
-                        }
+            for (int id = 1; id <= n_obj; id++) {
+                if (!has_core[id]) continue;
+                int dy = max_y[id] - min_y[id] + 1;
+                int dx = max_x[id] - min_x[id] + 1;
+                int area = areas[id];
+                if (area >= min_a && area <= max_a && dy <= max_dy && dx <= max_dx) {
+                    keep_c[id] = 1;
+                    if (area >= sa_min_a && area <= sa_max_a &&
+                        dy >= sa_min_dy && dy <= sa_max_dy &&
+                        dx >= sa_min_dx && dx <= sa_max_dx) {
+                        keep_s[id] = 1;
                     }
                 }
-sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
-        for (int y = _r0; y < _r1; ++y) {
+            }
+            sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
+                for (int y = _r0; y < _r1; ++y) {
                     const int32_t* lr = lbl_h + (size_t)y * hw;
                     uint8_t* ch = char_h + (size_t)y * hw;
                     uint8_t* st = stand_h + (size_t)y * hw;
@@ -556,25 +544,31 @@ sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
                         st[x] = keep_s[id];
                     }
                 }
-    });
+            });
 
-                dilate_1d_h(char_h, tmp_h, hh, hw, 20 * s, nthr);
-                dilate_1d_v(tmp_h, body_h, hh, hw, 3 * s, nthr);
+            dilate_1d_h(char_h, tmp_h, hh, hw, 20 * s, nthr);
+            dilate_1d_v(tmp_h, body_h, hh, hw, 3 * s, nthr);
 
-                int n_w = ccl_4conn_rl(body_h, lbl_h, hh, hw);
-                if (n_w > 0) {
-                    int* aw = (int*)calloc((size_t)n_w + 1, sizeof(int));
-                    uint8_t* vw = (uint8_t*)calloc((size_t)n_w + 1, 1);
-                    if (aw && vw) {
-                        for (size_t i = 0; i < nh; i++) {
-                            if (lbl_h[i]) aw[lbl_h[i]]++;
-                        }
-                        int min_wa = 8 * s2;
-                        for (int id = 1; id <= n_w; id++) {
-                            if (aw[id] >= min_wa) vw[id] = 1;
-                        }
-sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
-        for (int y = _r0; y < _r1; ++y) {
+            int n_w = ccl_4conn_rl(body_h, lbl_h, hh, hw, nthr);
+            if (n_w < 0) {
+                memset(out_tm, 0, nh);
+                rc = -1;
+            } else if (n_w > 0) {
+                int* aw = (int*)calloc((size_t)n_w + 1, sizeof(int));
+                uint8_t* vw = (uint8_t*)calloc((size_t)n_w + 1, 1);
+                if (!aw || !vw) {
+                    memset(out_tm, 0, nh);
+                    rc = -1;
+                } else {
+                    for (size_t i = 0; i < nh; i++) {
+                        if (lbl_h[i]) aw[lbl_h[i]]++;
+                    }
+                    int min_wa = 8 * s2;
+                    for (int id = 1; id <= n_w; id++) {
+                        if (aw[id] >= min_wa) vw[id] = 1;
+                    }
+                    sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
+                        for (int y = _r0; y < _r1; ++y) {
                             const int32_t* lr = lbl_h + (size_t)y * hw;
                             const uint8_t* ch = char_h + (size_t)y * hw;
                             const uint8_t* st = stand_h + (size_t)y * hw;
@@ -583,36 +577,32 @@ sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
                                 cr[x] = ((ch[x] && vw[lr[x]]) || st[x]) ? 1 : 0;
                             }
                         }
-    });
-                    }
-                    free(aw); free(vw);
-                } else {
-                    memcpy(core_h, stand_h, nh);
+                    });
                 }
+                free(aw); free(vw);
+            } else {
+                memcpy(core_h, stand_h, nh);
+            }
 
+            if (rc == 0) {
                 dilate_1d_h(core_h, tmp_h, hh, hw, 5 * s, nthr);
                 dilate_1d_v(tmp_h, out_tm, hh, hw, 5 * s, nthr);
-sd::parallel_for_rows(hh, sd::resolve_threads(0), [&](int _r0, int _r1) {
-        for (int y = _r0; y < _r1; ++y) {
-                    const uint8_t* ht = ht_h + (size_t)y * hw;
-                    uint8_t* om = out_tm + (size_t)y * hw;
-                    for (int x = 0; x < hw; x++) {
-                        if (ht[x]) om[x] = 0;
+                sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
+                    for (int y = _r0; y < _r1; ++y) {
+                        const uint8_t* ht = ht_h + (size_t)y * hw;
+                        uint8_t* om = out_tm + (size_t)y * hw;
+                        for (int x = 0; x < hw; x++) {
+                            if (ht[x]) om[x] = 0;
+                        }
                     }
-                }
-    });
+                });
             }
-            free(has_core); free(areas); free(min_y); free(max_y);
-            free(min_x); free(max_x); free(keep_c); free(keep_s);
         }
-        free(arena);
+        free(has_core); free(areas); free(min_y); free(max_y);
+        free(min_x); free(max_x); free(keep_c); free(keep_s);
     }
-
-    
-
-
-
-    return 0;
+    free(arena);
+    return rc;
 }
 
 
@@ -667,43 +657,43 @@ static void run_constrained_dbs_c(
 ) {
     const int row_bytes = (width + 7) >> 3;
     const size_t total = (size_t)width * height;
-    uint8_t* row_active  = (uint8_t*)calloc((size_t)height, 1);
-    uint8_t* row_need_ce = (uint8_t*)calloc((size_t)height, 1);
-    uint8_t* row_need_e0 = (uint8_t*)calloc((size_t)height, 1);
+    uint8_t* row_active   = (uint8_t*)calloc((size_t)height, 1);
+    uint8_t* row_need_ce  = (uint8_t*)calloc((size_t)height, 1);
+    uint8_t* row_need_ce7 = (uint8_t*)calloc((size_t)height, 1);
+    uint8_t* row_need_e0  = (uint8_t*)calloc((size_t)height, 1);
     int iter, pass;
 
-    if (!row_active || !row_need_ce || !row_need_e0) {
-        free(row_active); free(row_need_ce); free(row_need_e0);
+    if (!row_active || !row_need_ce || !row_need_ce7 || !row_need_e0) {
+        free(row_active); free(row_need_ce); free(row_need_ce7); free(row_need_e0);
         return;
     }
 
-    int any_active = 0;
-std::atomic<int> _red_any_active{any_active};
+    std::atomic<int> _red_any_active{0};
     sd::parallel_for_rows((height - 6) - (5), num_bands, [&](int _r0, int _r1) {
-        int any_active = 0;
+        int local_active = 0;
         for (int y = (5) + _r0; y < (5) + _r1; ++y) {
-        int yh = y >> 1;
-        if (yh >= tm_h) yh = tm_h - 1;
-        const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
-        const uint8_t* ir = img_u8 + (size_t)y * width;
-        for (int x = 5; x < width - 6; x++) {
-            int xh = x >> 1;
-            if (xh >= tm_w) xh = tm_w - 1;
-            if (tm_row[xh]) continue;
-            float r_val = dither_val_lut[ir[x]];
-            if (r_val > 0.06f && r_val < 0.94f) {
-                row_active[y] = 1;
-                any_active = 1;
-                break;
+            int yh = y >> 1;
+            if (yh >= tm_h) yh = tm_h - 1;
+            const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
+            const uint8_t* ir = img_u8 + (size_t)y * width;
+            for (int x = 5; x < width - 6; x++) {
+                int xh = x >> 1;
+                if (xh >= tm_w) xh = tm_w - 1;
+                if (tm_row[xh]) continue;
+                float r_val = dither_val_lut[ir[x]];
+                if (r_val > 0.06f && r_val < 0.94f) {
+                    row_active[y] = 1;
+                    local_active = 1;
+                    break;
+                }
             }
         }
-    }
-        if (any_active) _red_any_active.store(1, std::memory_order_relaxed);
+        if (local_active) _red_any_active.store(1, std::memory_order_relaxed);
     });
-    any_active = _red_any_active.load(std::memory_order_relaxed);
+    int any_active = _red_any_active.load(std::memory_order_relaxed);
 
     if (!any_active) {
-        free(row_active); free(row_need_ce); free(row_need_e0);
+        free(row_active); free(row_need_ce); free(row_need_ce7); free(row_need_e0);
         return;
     }
 
@@ -712,6 +702,9 @@ std::atomic<int> _red_any_active{any_active};
         int c0 = (y - 5 < 0) ? 0 : (y - 5);
         int c1 = (y + 5 >= height) ? (height - 1) : (y + 5);
         for (int yy = c0; yy <= c1; yy++) row_need_ce[yy] = 1;
+        int c7_0 = (y - 7 < 0) ? 0 : (y - 7);
+        int c7_1 = (y + 7 >= height) ? (height - 1) : (y + 7);
+        for (int yy = c7_0; yy <= c7_1; yy++) row_need_ce7[yy] = 1;
         int e_lo = (y - 9 < 0) ? 0 : (y - 9);
         int e_hi = (y + 9 >= height) ? (height - 1) : (y + 9);
         for (int yy = e_lo; yy <= e_hi; yy++) row_need_e0[yy] = 1;
@@ -724,156 +717,169 @@ std::atomic<int> _red_any_active{any_active};
 
     if (!b || !e0 || !tmp || !ce) {
         free(b); free(e0); free(tmp); free(ce);
-        free(row_active); free(row_need_ce); free(row_need_e0);
+        free(row_active); free(row_need_ce); free(row_need_ce7); free(row_need_e0);
         return;
     }
 
-sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+    sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
-        if (!row_need_e0[y]) continue;
-        uint8_t* br = b + (size_t)y * width;
-        const uint8_t* ir = img_u8 + (size_t)y * width;
-        float* er = e0 + (size_t)y * width;
-        unpack_row_01(out_packed + (size_t)y * row_bytes, br, width);
-        for (int x = 0; x < width; x++) {
-            er[x] = (float)br[x] - dither_val_lut[ir[x]];
+            if (!row_need_e0[y]) continue;
+            uint8_t* br = b + (size_t)y * width;
+            const uint8_t* ir = img_u8 + (size_t)y * width;
+            float* er = e0 + (size_t)y * width;
+            unpack_row_01(out_packed + (size_t)y * row_bytes, br, width);
+            for (int x = 0; x < width; x++) {
+                er[x] = (float)br[x] - dither_val_lut[ir[x]];
+            }
         }
-    }
     });
 
     for (iter = 0; iter < 2; iter++) {
         const float* src = (iter == 0) ? e0 : ce;
-        const uint8_t* mask_h = (iter == 0) ? row_need_e0 : row_need_ce;
-sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
-        for (int y = _r0; y < _r1; ++y) {
-            if (!mask_h[y]) continue;
-            const float* sr = src + (size_t)y * width;
-            float* tr = tmp + (size_t)y * width;
-            for (int x = 0; x < width; x++) {
-                float acc = 0.0f;
-                for (int k = -2; k <= 2; k++) {
-                    int xx = x + k;
-                    if (xx < 0) xx = 0;
-                    else if (xx >= width) xx = width - 1;
-                    acc += sr[xx] * DBS_G1D[k + 2];
+        const uint8_t* mask_h = (iter == 0) ? row_need_e0 : row_need_ce7;
+        const uint8_t* mask_v = (iter == 0) ? row_need_ce7 : row_need_ce;
+        sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+            for (int y = _r0; y < _r1; ++y) {
+                if (!mask_h[y]) continue;
+                const float* sr = src + (size_t)y * width;
+                float* tr = tmp + (size_t)y * width;
+                for (int x = 0; x < width; x++) {
+                    float acc = 0.0f;
+                    for (int k = -2; k <= 2; k++) {
+                        int xx = x + k;
+                        if (xx < 0) xx = 0;
+                        else if (xx >= width) xx = width - 1;
+                        acc += sr[xx] * DBS_G1D[k + 2];
+                    }
+                    tr[x] = acc;
                 }
-                tr[x] = acc;
             }
-        }
-    });
-sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
-        for (int y = _r0; y < _r1; ++y) {
-            if (!row_need_ce[y] && (iter == 1 || !row_need_e0[y])) continue;
-            float* dr = ce + (size_t)y * width;
-            for (int x = 0; x < width; x++) {
-                float acc = 0.0f;
-                for (int k = -2; k <= 2; k++) {
-                    int yy = y + k;
-                    if (yy < 0) yy = 0;
-                    else if (yy >= height) yy = height - 1;
-                    acc += tmp[(size_t)yy * width + x] * DBS_G1D[k + 2];
+        });
+        sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+            for (int y = _r0; y < _r1; ++y) {
+                if (!mask_v[y]) continue;
+                float* dr = ce + (size_t)y * width;
+                for (int x = 0; x < width; x++) {
+                    float acc = 0.0f;
+                    for (int k = -2; k <= 2; k++) {
+                        int yy = y + k;
+                        if (yy < 0) yy = 0;
+                        else if (yy >= height) yy = height - 1;
+                        acc += tmp[(size_t)yy * width + x] * DBS_G1D[k + 2];
+                    }
+                    dr[x] = acc;
                 }
-                dr[x] = acc;
             }
-        }
-    });
+        });
     }
 
     const float c00 = DBS_C[4][4];
     const float c01 = DBS_C[4][5];
     const float base_dE = 2.0f * (c00 - c01);
 
+    const int dbs_y0 = 5;
+    const int dbs_y1 = height - 6;
+    const int dbs_rows = dbs_y1 - dbs_y0;
+    const int eff_bands = (dbs_rows >= 24) ? std::max(1, std::min(num_bands, dbs_rows / 24)) : 1;
+    const int n_phases = (eff_bands > 1) ? 2 : 1;
+
     for (pass = 0; pass < 2; pass++) {
-    sd::parallel_bands(num_bands, [&](int _sd_tid, int /*_sd_nb*/) {
-            int bi = 0;
-            bi = _sd_tid;
-            int y0 = (bi * height) / num_bands;
-            int y1 = ((bi + 1) * height) / num_bands;
-            int ys = (y0 < 5) ? 5 : (y0 + 5);
-            int ye = (y1 > height - 6) ? (height - 6) : (y1 - 5);
+        for (int phase = 0; phase < n_phases; ++phase) {
+            sd::parallel_bands(eff_bands, [&](int bi, int nb) {
+                int by0 = dbs_y0 + (bi * dbs_rows) / nb;
+                int by1 = dbs_y0 + ((bi + 1) * dbs_rows) / nb;
+                int ym  = (by0 + by1) / 2;
+                int ys  = (n_phases == 1) ? by0 : ((phase == 0) ? by0 : ym);
+                int ye  = (n_phases == 1) ? by1 : ((phase == 0) ? ym  : by1);
 
-            for (int yy = ys; yy < ye; yy++) {
-                if (!row_active[yy]) continue;
+                for (int yy = ys; yy < ye; yy++) {
+                    if (!row_active[yy]) continue;
 
-                int yh = yy >> 1;
-                if (yh >= tm_h) yh = tm_h - 1;
-                const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
-                const uint8_t* ir = img_u8 + (size_t)yy * width;
-                const uint8_t* ir_next = img_u8 + (size_t)(yy + 1) * width;
-                uint8_t* br = b + (size_t)yy * width;
-                uint8_t* br_next = b + (size_t)(yy + 1) * width;
+                    int yh = yy >> 1;
+                    if (yh >= tm_h) yh = tm_h - 1;
+                    int yh_next = (yy + 1) >> 1;
+                    if (yh_next >= tm_h) yh_next = tm_h - 1;
+                    const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
+                    const uint8_t* tm_next_row = tm_half + (size_t)yh_next * tm_w;
+                    const uint8_t* ir = img_u8 + (size_t)yy * width;
+                    const uint8_t* ir_next = img_u8 + (size_t)(yy + 1) * width;
+                    uint8_t* br = b + (size_t)yy * width;
+                    uint8_t* br_next = b + (size_t)(yy + 1) * width;
 
-                for (int x = 5; x < width - 6; x++) {
-                    int xh = x >> 1;
-                    if (xh >= tm_w) xh = tm_w - 1;
-                    if (tm_row[xh]) continue;
+                    for (int x = 5; x < width - 6; x++) {
+                        int xh = x >> 1;
+                        if (xh >= tm_w) xh = tm_w - 1;
+                        if (tm_row[xh]) continue;
 
-                    float r_val = dither_val_lut[ir[x]];
-                    if (r_val <= 0.06f || r_val >= 0.94f) continue;
+                        float r_val = dither_val_lut[ir[x]];
+                        if (r_val <= 0.06f || r_val >= 0.94f) continue;
 
-                    uint8_t v0 = br[x];
-                    uint8_t v1 = br[x + 1];
-                    if (v0 != v1) {
-                        float r1 = dither_val_lut[ir[x + 1]];
-                        if (r1 > 0.06f && r1 < 0.94f) {
-                            float a0 = (float)((int)v1 - (int)v0);
-                            float dE = base_dE + 2.0f * a0 * (ce[(size_t)yy * width + x] - ce[(size_t)yy * width + x + 1]);
-                            if (dE < -1e-5f) {
-                                int ok = 1;
-                                if (r_val > 0.35f && r_val < 0.85f) {
-                                    int cb = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy, x + 1);
-                                    br[x] = v1; br[x + 1] = v0;
-                                    int ca = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy, x + 1);
-                                    if (ca > cb) {
-                                        br[x] = v0; br[x + 1] = v1;
-                                        ok = 0;
-                                    }
-                                } else {
-                                    br[x] = v1; br[x + 1] = v0;
-                                }
-                                if (ok) {
-                                    for (int dy = -4; dy <= 4; dy++) {
-                                        float* cer = ce + (size_t)(yy + dy) * width;
-                                        const float* crow = DBS_C[dy + 4];
-                                        for (int dx = -4; dx <= 4; dx++) {
-                                            float dv = a0 * crow[dx + 4];
-                                            cer[x + dx]     += dv;
-                                            cer[x + 1 + dx] -= dv;
+                        uint8_t v0 = br[x];
+                        uint8_t v1 = br[x + 1];
+                        if (v0 != v1) {
+                            int xh1 = (x + 1) >> 1;
+                            if (xh1 >= tm_w) xh1 = tm_w - 1;
+                            float r1 = dither_val_lut[ir[x + 1]];
+                            if (!tm_row[xh1] && r1 > 0.06f && r1 < 0.94f) {
+                                float a0 = (float)((int)v1 - (int)v0);
+                                float dE = base_dE + 2.0f * a0 * (ce[(size_t)yy * width + x] - ce[(size_t)yy * width + x + 1]);
+                                if (dE < -1e-5f) {
+                                    int ok = 1;
+                                    if (r_val > 0.35f && r_val < 0.85f) {
+                                        int cb = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy, x + 1);
+                                        br[x] = v1; br[x + 1] = v0;
+                                        int ca = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy, x + 1);
+                                        if (ca > cb) {
+                                            br[x] = v0; br[x + 1] = v1;
+                                            ok = 0;
                                         }
+                                    } else {
+                                        br[x] = v1; br[x + 1] = v0;
                                     }
-                                    continue;
+                                    if (ok) {
+                                        for (int dy = -4; dy <= 4; dy++) {
+                                            float* cer = ce + (size_t)(yy + dy) * width;
+                                            const float* crow = DBS_C[dy + 4];
+                                            for (int dx = -4; dx <= 4; dx++) {
+                                                float dv = a0 * crow[dx + 4];
+                                                cer[x + dx]     += dv;
+                                                cer[x + 1 + dx] -= dv;
+                                            }
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                    }
-                    uint8_t v2 = br_next[x];
-                    if (v0 != v2) {
-                        float r2 = dither_val_lut[ir_next[x]];
-                        if (r2 > 0.06f && r2 < 0.94f) {
-                            float a0 = (float)((int)v2 - (int)v0);
-                            float dE = base_dE + 2.0f * a0 * (ce[(size_t)yy * width + x] - ce[(size_t)(yy + 1) * width + x]);
-                            if (dE < -1e-5f) {
-                                int ok = 1;
-                                if (r_val > 0.35f && r_val < 0.85f) {
-                                    int cb = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy + 1, x);
-                                    br[x] = v2; br_next[x] = v0;
-                                    int ca = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy + 1, x);
-                                    if (ca > cb) {
-                                        br[x] = v0; br_next[x] = v2;
-                                        ok = 0;
+                        uint8_t v2 = br_next[x];
+                        if (v0 != v2) {
+                            float r2 = dither_val_lut[ir_next[x]];
+                            if (!tm_next_row[xh] && r2 > 0.06f && r2 < 0.94f) {
+                                float a0 = (float)((int)v2 - (int)v0);
+                                float dE = base_dE + 2.0f * a0 * (ce[(size_t)yy * width + x] - ce[(size_t)(yy + 1) * width + x]);
+                                if (dE < -1e-5f) {
+                                    int ok = 1;
+                                    if (r_val > 0.35f && r_val < 0.85f) {
+                                        int cb = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy + 1, x);
+                                        br[x] = v2; br_next[x] = v0;
+                                        int ca = local_clump_cost_u8(b, width, yy, x) + local_clump_cost_u8(b, width, yy + 1, x);
+                                        if (ca > cb) {
+                                            br[x] = v0; br_next[x] = v2;
+                                            ok = 0;
+                                        }
+                                    } else {
+                                        br[x] = v2; br_next[x] = v0;
                                     }
-                                } else {
-                                    br[x] = v2; br_next[x] = v0;
-                                }
-                                if (ok) {
-                                    for (int dy = -4; dy <= 4; dy++) {
-                                        float* cer0 = ce + (size_t)(yy + dy) * width;
-                                        float* cer1 = ce + (size_t)(yy + 1 + dy) * width;
-                                        const float* crow = DBS_C[dy + 4];
-                                        for (int dx = -4; dx <= 4; dx++) {
-                                            float dv = a0 * crow[dx + 4];
-                                            cer0[x + dx] += dv;
-                                            cer1[x + dx] -= dv;
+                                    if (ok) {
+                                        for (int dy = -4; dy <= 4; dy++) {
+                                            float* cer0 = ce + (size_t)(yy + dy) * width;
+                                            float* cer1 = ce + (size_t)(yy + 1 + dy) * width;
+                                            const float* crow = DBS_C[dy + 4];
+                                            for (int dx = -4; dx <= 4; dx++) {
+                                                float dv = a0 * crow[dx + 4];
+                                                cer0[x + dx] += dv;
+                                                cer1[x + dx] -= dv;
+                                            }
                                         }
                                     }
                                 }
@@ -881,26 +887,26 @@ sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
-sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+    sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
-        if (!row_active[y] && (y == 0 || !row_active[y - 1])) continue;
-        pack_row_01(b + (size_t)y * width, out_packed + (size_t)y * row_bytes, width);
-    }
+            if (!row_active[y] && (y == 0 || !row_active[y - 1])) continue;
+            pack_row_01(b + (size_t)y * width, out_packed + (size_t)y * row_bytes, width);
+        }
     });
 
     free(b); free(e0); free(tmp); free(ce);
-    free(row_active); free(row_need_ce); free(row_need_e0);
+    free(row_active); free(row_need_ce); free(row_need_ce7); free(row_need_e0);
 }
 
 static inline void process_row_mode(
     int mode, int width, int y, int height, int write_out,
     const uint8_t* img_row, const uint8_t* row_ym1, const uint8_t* row_yp1,
     const uint8_t* tm_row, int tm_w,
-    const float* dither_val_lut, const uint8_t* lut_idx_map,
+    const float* dither_val_lut,
     float* c_row, float* n_row, uint8_t* packed_row,
     int64_t text_A, int64_t text_B, int64_t text_C
 ) {
@@ -984,11 +990,24 @@ static inline void process_row_mode(
             n_row[x + 1] += err * (4.0f / 32.0f);
             n_row[x + 2] += err * (2.0f / 32.0f);
         } else {
-            const float (*lut)[3] = (mode == 2) ? OSTRO_LUT : ZHOU_LUT;
-            uint8_t l_idx = lut_idx_map[raw_u8];
-            c_row[x + 1] += err * lut[l_idx][0];
-            n_row[x - 1] += err * lut[l_idx][1];
-            n_row[x]     += err * lut[l_idx][2];
+            if (raw_u8 >= 8 && raw_u8 <= 245 && x >= 2 && x + 1 < width && y + 1 < height) {
+                const float* lut = (err >= 0.0f) ? SIGN_LUT_POS : SIGN_LUT_NEG;
+                float a_r   = 9.0f * lut[(int)img_row[x + 1] - (int)raw_u8 + 255];
+                float a_bl2 = 1.0f * lut[(int)row_yp1[x - 2] - (int)raw_u8 + 255];
+                float a_bl1 = 1.0f * lut[(int)row_yp1[x - 1] - (int)raw_u8 + 255];
+                float a_b   = 5.0f * lut[(int)row_yp1[x]     - (int)raw_u8 + 255];
+                float inv_ws = err / (a_r + a_bl2 + a_bl1 + a_b);
+                c_row[x + 1] += a_r   * inv_ws;
+                n_row[x - 2] += a_bl2 * inv_ws;
+                n_row[x - 1] += a_bl1 * inv_ws;
+                n_row[x]     += a_b   * inv_ws;
+            } else {
+                float inv_ws = err * 0.0625f;
+                c_row[x + 1] += 9.0f * inv_ws;
+                n_row[x - 2] += 1.0f * inv_ws;
+                n_row[x - 1] += 1.0f * inv_ws;
+                n_row[x]     += 5.0f * inv_ws;
+            }
         }
 
         if (write_out) {
@@ -1024,181 +1043,100 @@ static inline void process_row_mode(
 }
 
 extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* tm_half, uint8_t* out_packed, int width, int height, int tm_w, int tm_h, int mode, float p_white_inv, float p_low_text, float inv_span_text, float gamma_val, float sharpen_val, int clean_edges, int hq_dbs, int max_bands) {
+    (void)clean_edges;
+    if (!img_u8 || !tm_half || !out_packed || width <= 0 || height <= 0 || tm_w <= 0 || tm_h <= 0) {
+        return -1;
+    }
+
     static std::once_flag _sd_lut_once;
     std::call_once(_sd_lut_once, []() { init_luts(); });
 
-
-
-
-
-
     const int row_bytes = (width + 7) >> 3;
 
-    
-
     float dither_val_lut[256];
-    uint8_t lut_idx_map[256];
     for (int i = 0; i < 256; i++) {
         float v = ((float)i / 255.0f) * p_white_inv;
         if (v > 1.0f) v = 1.0f;
-        if (gamma_val != 1.0f && v > 0.0f && v < 1.0f) {
+        else if (v < 0.0f) v = 0.0f;
+        if (gamma_val != 1.0f && gamma_val > 0.0f && v > 0.0f && v < 1.0f) {
             v = powf(v, gamma_val);
         }
         dither_val_lut[i] = v;
-        int idx = (int)(v * 255.0f + 0.5f);
-        if (idx < 0) idx = 0;
-        else if (idx > 255) idx = 255;
-        lut_idx_map[i] = (uint8_t)idx;
     }
 
     const int64_t SCALE = 65536;
     const int64_t text_A = (int64_t)llround((double)(12.0f * (1.0f + sharpen_val)) * (double)SCALE);
     const int64_t text_B = (int64_t)llround((double)sharpen_val * (double)SCALE);
-    const double rhs = 12.0 * 255.0 * ((double)p_low_text + 0.48 / (double)inv_span_text);
+    const double safe_inv_span = (inv_span_text > 1e-6f) ? (double)inv_span_text : 1.0;
+    const double rhs = 12.0 * 255.0 * ((double)p_low_text + 0.48 / safe_inv_span);
     const int64_t text_C = (int64_t)llround(rhs * (double)SCALE);
 
     int num_bands = sd::resolve_threads(max_bands);
+    std::atomic<int> alloc_err{0};
 
-    std::barrier _omp_barrier(num_bands);
-    sd::parallel_bands(num_bands, [&](int _sd_tid, int /*_sd_nb*/) {
-        int band_i = 0;
-        band_i = _sd_tid;
+    sd::parallel_bands(num_bands, [&](int band_i, int /*_sd_nb*/) {
         int y_start = (band_i * height) / num_bands;
         int y_end   = ((band_i + 1) * height) / num_bands;
         int y_sim_start = (mode == 5) ? y_start : ((y_start >= 12) ? (y_start - 12) : 0);
 
         float* err_curr = (mode == 5) ? NULL : (float*)calloc((size_t)width + 6, sizeof(float));
         float* err_next = (mode == 5) ? NULL : (float*)calloc((size_t)width + 6, sizeof(float));
-        if (mode == 5 || (err_curr && err_next)) {
-            float* c_row = err_curr ? (err_curr + 3) : NULL;
-            float* n_row = err_next ? (err_next + 3) : NULL;
+        if (mode != 5 && (!err_curr || !err_next)) {
+            alloc_err.store(1, std::memory_order_relaxed);
+            free(err_curr);
+            free(err_next);
+            return;
+        }
+        float* c_row = err_curr ? (err_curr + 3) : NULL;
+        float* n_row = err_next ? (err_next + 3) : NULL;
 
-            for (int y = y_sim_start; y < y_end; y++) {
-                const uint8_t* img_row = img_u8 + (size_t)y * width;
-                const uint8_t* row_ym1 = img_u8 + (size_t)((y > 0) ? (y - 1) : 0) * width;
-                const uint8_t* row_yp1 = img_u8 + (size_t)((y + 1 < height) ? (y + 1) : (height - 1)) * width;
-                uint8_t* packed_row    = out_packed + (size_t)y * row_bytes;
-                int write_out          = (y >= y_start);
+        for (int y = y_sim_start; y < y_end; y++) {
+            const uint8_t* img_row = img_u8 + (size_t)y * width;
+            const uint8_t* row_ym1 = img_u8 + (size_t)((y > 0) ? (y - 1) : 0) * width;
+            const uint8_t* row_yp1 = img_u8 + (size_t)((y + 1 < height) ? (y + 1) : (height - 1)) * width;
+            uint8_t* packed_row    = out_packed + (size_t)y * row_bytes;
+            int write_out          = (y >= y_start);
 
-                int yh = y >> 1;
-                if (yh >= tm_h) yh = tm_h - 1;
-                const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
+            int yh = y >> 1;
+            if (yh >= tm_h) yh = tm_h - 1;
+            const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
 
-                if (err_next) memset(err_next, 0, ((size_t)width + 6) * sizeof(float));
+            if (err_next) memset(err_next, 0, ((size_t)width + 6) * sizeof(float));
 
-                switch (mode) {
-                    case 0:
-                        process_row_mode(0, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, lut_idx_map, c_row, n_row, packed_row, text_A, text_B, text_C);
-                        break;
-                    case 1:
-                        process_row_mode(1, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, lut_idx_map, c_row, n_row, packed_row, text_A, text_B, text_C);
-                        break;
-                    case 2:
-                        process_row_mode(2, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, lut_idx_map, c_row, n_row, packed_row, text_A, text_B, text_C);
-                        break;
-                    case 3:
-                        process_row_mode(3, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, lut_idx_map, c_row, n_row, packed_row, text_A, text_B, text_C);
-                        break;
-                    case 5:
-                        process_row_mode(5, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, lut_idx_map, c_row, n_row, packed_row, text_A, text_B, text_C);
-                        break;
-                    default:
-                        process_row_mode(4, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, lut_idx_map, c_row, n_row, packed_row, text_A, text_B, text_C);
-                        break;
-                }
+            switch (mode) {
+                case 0:
+                    process_row_mode(0, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    break;
+                case 1:
+                    process_row_mode(1, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    break;
+                case 5:
+                    process_row_mode(5, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    break;
+                default:
+                    process_row_mode(4, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    break;
+            }
 
-                if (err_curr && err_next) {
-                    float* tmp_ptr = err_curr;
-                    err_curr = err_next;
-                    err_next = tmp_ptr;
-                    c_row = err_curr + 3;
-                    n_row = err_next + 3;
-                }
+            if (err_curr && err_next) {
+                float* tmp_ptr = err_curr;
+                err_curr = err_next;
+                err_next = tmp_ptr;
+                c_row = err_curr + 3;
+                n_row = err_next + 3;
             }
         }
         free(err_curr);
         free(err_next);
-
-        if (clean_edges) {
-            _omp_barrier.arrive_and_wait();
-            uint8_t* r_prev     = (y_start < y_end) ? (uint8_t*)malloc((size_t)width) : NULL;
-            uint8_t* r_curr     = (y_start < y_end) ? (uint8_t*)malloc((size_t)width) : NULL;
-            uint8_t* r_next     = (y_start < y_end) ? (uint8_t*)malloc((size_t)width) : NULL;
-            uint8_t* r_bot_halo = (y_start < y_end) ? (uint8_t*)malloc((size_t)width) : NULL;
-
-            if (r_prev && r_curr && r_next && r_bot_halo) {
-                int y_top = (y_start > 0) ? (y_start - 1) : 0;
-                int y_bot = (y_end < height) ? y_end : (height - 1);
-                unpack_row_01(out_packed + (size_t)y_top   * row_bytes, r_prev,     width);
-                unpack_row_01(out_packed + (size_t)y_start * row_bytes, r_curr,     width);
-                unpack_row_01(out_packed + (size_t)y_bot   * row_bytes, r_bot_halo, width);
-            }
-            _omp_barrier.arrive_and_wait();
-            if (r_prev && r_curr && r_next && r_bot_halo) {
-                for (int y = y_start; y < y_end; y++) {
-                    if (y + 1 < y_end) {
-                        unpack_row_01(out_packed + (size_t)(y + 1) * row_bytes, r_next, width);
-                    } else {
-                        memcpy(r_next, r_bot_halo, (size_t)width);
-                    }
-
-                    int yh = y >> 1;
-                    if (yh >= tm_h) yh = tm_h - 1;
-                    const uint8_t* tm_row = tm_half + (size_t)yh * tm_w;
-
-                    if (row_has_text(tm_row, tm_w)) {
-                        uint8_t* packed_row = out_packed + (size_t)y * row_bytes;
-                        uint8_t byte_acc = 0;
-                        for (int x = 0; x < width; x++) {
-                            int out_bit = r_curr[x];
-                            int xh = x >> 1;
-                            if (xh >= tm_w) xh = tm_w - 1;
-
-                            if (tm_row[xh]) {
-                                int xm1 = (x > 0) ? (x - 1) : 0;
-                                int xp1 = (x + 1 < width) ? (x + 1) : (width - 1);
-                                int nb_black = (1 - r_prev[xm1]) + (1 - r_prev[x]) + (1 - r_prev[xp1])
-                                             + (1 - r_curr[xm1])                   + (1 - r_curr[xp1])
-                                             + (1 - r_next[xm1]) + (1 - r_next[x]) + (1 - r_next[xp1]);
-
-                                if (out_bit == 0) {
-                                    if (nb_black == 0) out_bit = 1;
-                                } else {
-                                    if (nb_black == 8) out_bit = 0;
-                                }
-                            }
-
-                            if (out_bit) {
-                                byte_acc |= (uint8_t)(0x80 >> (x & 7));
-                            }
-                            if ((x & 7) == 7 || x == width - 1) {
-                                packed_row[x >> 3] = byte_acc;
-                                byte_acc = 0;
-                            }
-                        }
-                    }
-
-                    uint8_t* tmp = r_prev;
-                    r_prev = r_curr;
-                    r_curr = r_next;
-                    r_next = tmp;
-                }
-            }
-            free(r_prev);
-            free(r_curr);
-            free(r_next);
-            free(r_bot_halo);
-        }
     });
+
+    if (alloc_err.load(std::memory_order_relaxed)) {
+        return -1;
+    }
 
     if (hq_dbs && mode != 5 && width > 16 && height > 16) {
         run_constrained_dbs_c(img_u8, tm_half, out_packed, width, height, tm_w, tm_h, dither_val_lut, num_bands);
     }
-
-    
-
-
-
 
     return 0;
 }
@@ -1209,6 +1147,12 @@ extern "C" SD_API void sd_fast_percentiles_u8(
     float p1, float p2, float p3,
     float* out_v1, float* out_v2, float* out_v3
 ) {
+    if (!img_u8 || width <= 0 || height <= 0) {
+        if (out_v1) *out_v1 = 0.0f;
+        if (out_v2) *out_v2 = 0.0f;
+        if (out_v3) *out_v3 = 0.0f;
+        return;
+    }
     uint64_t hist[256] = {0};
     uint64_t total = 0;
     for (int y = 0; y < height; y += 4) {
@@ -1220,6 +1164,8 @@ extern "C" SD_API void sd_fast_percentiles_u8(
     }
     auto pick = [&](float p) -> float {
         if (total == 0) return 0.0f;
+        if (p < 0.0f) p = 0.0f;
+        else if (p > 100.0f) p = 100.0f;
         uint64_t target = (uint64_t)((double)p * 0.01 * (double)(total - 1));
         uint64_t acc = 0;
         for (int v = 0; v < 256; ++v) {
@@ -1236,6 +1182,7 @@ extern "C" SD_API void sd_fast_percentiles_u8(
 extern "C" SD_API int sd_pack_1bit_if_binary(
     const uint8_t* img_u8, uint8_t* out_packed, int width, int height
 ) {
+    if (!img_u8 || !out_packed || width <= 0 || height <= 0) return 0;
     const size_t n = (size_t)width * (size_t)height;
     for (size_t i = 0; i < n; ++i) {
         uint8_t v = img_u8[i];

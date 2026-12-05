@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <thread>
 #include <vector>
 
@@ -21,20 +22,19 @@ inline void parallel_for_rows(int total_rows, int nthr, Fn&& fn) {
         fn(0, total_rows);
         return;
     }
-    std::vector<std::thread> workers;
+    std::vector<std::jthread> workers;
     workers.reserve(static_cast<size_t>(t - 1));
-    int chunk = (total_rows + t - 1) / t;
-    for (int i = 0; i < t; ++i) {
-        int y0 = i * chunk;
-        int y1 = std::min(total_rows, y0 + chunk);
-        if (y0 >= y1) break;
-        if (i == t - 1) {
-            fn(y0, y1);
-        } else {
+    for (int i = 0; i < t - 1; ++i) {
+        int y0 = static_cast<int>((static_cast<long long>(total_rows) * i) / t);
+        int y1 = static_cast<int>((static_cast<long long>(total_rows) * (i + 1)) / t);
+        if (y0 < y1) {
             workers.emplace_back([&fn, y0, y1]() { fn(y0, y1); });
         }
     }
-    for (auto& w : workers) w.join();
+    int main_y0 = static_cast<int>((static_cast<long long>(total_rows) * (t - 1)) / t);
+    if (main_y0 < total_rows) {
+        fn(main_y0, total_rows);
+    }
 }
 
 template <typename Fn>
@@ -43,13 +43,12 @@ inline void parallel_bands(int num_bands, Fn&& fn) {
         fn(0, 1);
         return;
     }
-    std::vector<std::thread> workers;
+    std::vector<std::jthread> workers;
     workers.reserve(static_cast<size_t>(num_bands - 1));
     for (int tid = 0; tid < num_bands - 1; ++tid) {
         workers.emplace_back([&fn, tid, num_bands]() { fn(tid, num_bands); });
     }
     fn(num_bands - 1, num_bands);
-    for (auto& w : workers) w.join();
 }
 
 } // namespace sd

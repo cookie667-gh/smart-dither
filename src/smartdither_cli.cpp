@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,11 +32,33 @@
 #include <fstream>
 #include <iostream>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+
+static fs::path get_executable_dir(const char* argv0) {
+    std::error_code ec;
+#ifdef _WIN32
+    wchar_t buf[32768];
+    DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (n > 0 && n < std::size(buf)) {
+        return fs::path(buf).parent_path();
+    }
+#elif defined(__linux__)
+    fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !self.empty()) {
+        return self.parent_path();
+    }
+#endif
+    if (argv0 && *argv0) {
+        fs::path p = fs::weakly_canonical(fs::path(argv0), ec);
+        if (!ec && !p.empty()) return p.parent_path();
+    }
+    return fs::current_path(ec);
+}
 
 static double ms_since(Clock::time_point t0, Clock::time_point t1) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -91,10 +114,11 @@ static fs::path next_available_path(const fs::path& p) {
 
 static std::vector<fs::path> expand_inputs(const std::vector<std::string>& raw_args) {
     std::vector<fs::path> out;
+    std::error_code ec;
     for (const auto& arg : raw_args) {
         if (arg.find('*') != std::string::npos || arg.find('?') != std::string::npos) {
             fs::path p(arg);
-            fs::path dir = p.has_parent_path() ? p.parent_path() : fs::current_path();
+            fs::path dir = p.has_parent_path() ? p.parent_path() : fs::current_path(ec);
             std::string pat = p.filename().string();
             std::string rx_str = "^";
             for (char c : pat) {
@@ -106,24 +130,26 @@ static std::vector<fs::path> expand_inputs(const std::vector<std::string>& raw_a
             rx_str += "$";
             std::regex rx(rx_str, std::regex::icase);
             std::vector<fs::path> matches;
-            if (fs::is_directory(dir)) {
-                for (const auto& entry : fs::directory_iterator(dir)) {
-                    if (entry.is_regular_file() && std::regex_match(entry.path().filename().string(), rx))
+            if (fs::is_directory(dir, ec)) {
+                for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+                    if (entry.is_regular_file(ec) && std::regex_match(entry.path().filename().string(), rx))
                         matches.push_back(entry.path());
                 }
             }
             std::sort(matches.begin(), matches.end(), natural_less);
             out.insert(out.end(), matches.begin(), matches.end());
-        } else if (fs::is_directory(arg)) {
+        } else if (fs::is_directory(arg, ec)) {
             std::vector<fs::path> matches;
-            for (const auto& entry : fs::directory_iterator(arg)) {
-                if (entry.is_regular_file() && is_supported_image_ext(entry.path()))
+            for (const auto& entry : fs::directory_iterator(arg, fs::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_regular_file(ec) && is_supported_image_ext(entry.path()))
                     matches.push_back(entry.path());
             }
             std::sort(matches.begin(), matches.end(), natural_less);
             out.insert(out.end(), matches.begin(), matches.end());
-        } else if (fs::is_regular_file(arg)) {
+        } else if (fs::is_regular_file(arg, ec)) {
             out.emplace_back(arg);
+        } else {
+            std::cerr << "Hinweis: Eingabe nicht gefunden oder kein regulaeres Bild: " << arg << "\n";
         }
     }
     return out;
@@ -180,10 +206,14 @@ static int compute_jbig2_flags(const Options& opt) {
 static bool read_file_bytes(const fs::path& p, std::vector<uint8_t>& out, std::string& err) {
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) { err = "Kann Datei nicht oeffnen: " + p.string(); return false; }
-    std::streamsize sz = ifs.tellg();
+    std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || sz > static_cast<std::streamoff>(INT_MAX)) {
+        err = "Ungueltige oder zu grosse Datei: " + p.string();
+        return false;
+    }
     ifs.seekg(0, std::ios::beg);
     out.resize(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+    if (!ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(sz))) {
         err = "Lesefehler: " + p.string();
         return false;
     }
@@ -195,6 +225,10 @@ static PageResult dither_gray_page(
     const Options& opt, int max_bands, Clock::time_point t0
 ) {
     PageResult res;
+    if (w <= 0 || h <= 0 || gray.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) {
+        res.err = "Ungueltige Bilddimensionen.";
+        return res;
+    }
     float dx = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dx > 0.0f ? raw_dx : 300.0f);
     float dy = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dy > 0.0f ? raw_dy : dx);
     if (opt.dpi_override <= 0.0f && opt.fit_a4 && (std::fabs(dx - 72.0f) < 1.0f || std::fabs(dx - 96.0f) < 1.0f)) {
@@ -206,7 +240,7 @@ static PageResult dither_gray_page(
         sd::deskew_gray(gray, w, h, max_bands);
     }
     if (opt.clean_borders) {
-        sd::clean_borders_gray(gray, w, h, dx, dy);
+        sd::clean_borders_gray(gray, w, h, dx, dy, max_bands);
     }
     auto t_pre1 = Clock::now();
 
@@ -275,16 +309,22 @@ static PageResult dither_gray_page(
     int tm_w = (w + 1) / 2, tm_h = (h + 1) / 2;
     int scale_factor = (std::max(w, h) >= 3500) ? 2 : 1;
     std::vector<uint8_t> tm_half(static_cast<size_t>(tm_w) * static_cast<size_t>(tm_h));
-    sd_build_rlsa_mask(gray.data(), tm_half.data(), w, h, p_white_inv, scale_factor, max_bands);
+    if (sd_build_rlsa_mask(gray.data(), tm_half.data(), w, h, p_white_inv, scale_factor, max_bands) != 0) {
+        res.err = "RLSA-Maskenerzeugung fehlgeschlagen (Speicherfehler).";
+        return res;
+    }
     auto t_rlsa = Clock::now();
 
-    sd_process_pipeline(
+    if (sd_process_pipeline(
         gray.data(), tm_half.data(), res.packed.data(),
         w, h, tm_w, tm_h, opt.mode,
         p_white_inv, p_low_text, inv_span_text,
         opt.gamma, opt.sharpen,
         0, opt.hq_dbs ? 1 : 0, max_bands
-    );
+    ) != 0) {
+        res.err = "Dithering-Pipeline fehlgeschlagen.";
+        return res;
+    }
     auto t_core = Clock::now();
 
     res.ms_pre  = ms_since(t_pre0, t_pre1);
@@ -337,6 +377,11 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
             int g = decoded[2 * i], a = decoded[2 * i + 1];
             gray[i] = static_cast<uint8_t>((g * a + 255 * (255 - a) + 127) / 255);
         }
+    } else if (comp == 3) {
+        for (size_t i = 0; i < npix; ++i) {
+            int r = decoded[3 * i], g = decoded[3 * i + 1], b = decoded[3 * i + 2];
+            gray[i] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
+        }
     } else {
         for (size_t i = 0; i < npix; ++i) {
             int r = decoded[4 * i], g = decoded[4 * i + 1], b = decoded[4 * i + 2], a = decoded[4 * i + 3];
@@ -353,7 +398,7 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
 static void print_help() {
     std::cout <<
         "smart-dither v8.1.0 (Standalone C++20 Zero-Dependency CLI)\n"
-        "Usage: smart-dither <input(s)|folder> [output.(png|pbm|jb2|pdf)] [options]\n\n"
+        "Usage: smart-dither <input(s)|folder> [output.(png|jb2|pdf)] [options]\n\n"
         "Inputs: PNG, JPEG, BMP, TGA, PNM, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
         "Default: Structure-Aware (Sign-Lap-SF4); --fit-a4 is automatic for PDF output.\n\n"
         "Options:\n"
@@ -372,6 +417,19 @@ static void print_help() {
         "  --profile            Print stage timings (Pre/Prep/RLSA/Core/Save)\n"
         "  --version            Print version\n"
         "  -h, --help           Show this help message\n";
+}
+
+static bool parse_float_arg(const char* s, float& out) {
+    try {
+        size_t idx = 0;
+        std::string str(s);
+        float v = std::stof(str, &idx);
+        if (idx != str.size() || !std::isfinite(v)) return false;
+        out = v;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 int main(int argc, char** argv) {
@@ -395,11 +453,22 @@ int main(int argc, char** argv) {
         else if (a == "--no-parallel") opt.parallel = false;
         else if (a == "--no-stretch") opt.no_stretch = true;
         else if (a == "-u" || a == "--upscale") opt.upscale_2x = true;
-        else if ((a == "-o" || a == "--output") && i + 1 < argc) opt.explicit_output = argv[++i];
-        else if (a == "--dpi" && i + 1 < argc) opt.dpi_override = std::stof(argv[++i]);
-        else if (a == "--gamma" && i + 1 < argc) opt.gamma = std::stof(argv[++i]);
-        else if (a == "--sharpen" && i + 1 < argc) opt.sharpen = std::stof(argv[++i]);
-        else if (!a.empty() && a[0] == '-') {
+        else if (a == "-o" || a == "--output") {
+            if (i + 1 >= argc) { std::cerr << "Fehlender Wert fuer Option: " << a << "\n"; return 2; }
+            opt.explicit_output = argv[++i];
+        } else if (a == "--dpi") {
+            if (i + 1 >= argc || !parse_float_arg(argv[++i], opt.dpi_override) || opt.dpi_override <= 0.0f) {
+                std::cerr << "Ungueltiger Wert fuer --dpi (> 0 erwartet).\n"; return 2;
+            }
+        } else if (a == "--gamma") {
+            if (i + 1 >= argc || !parse_float_arg(argv[++i], opt.gamma) || opt.gamma <= 0.0f) {
+                std::cerr << "Ungueltiger Wert fuer --gamma (> 0 erwartet).\n"; return 2;
+            }
+        } else if (a == "--sharpen") {
+            if (i + 1 >= argc || !parse_float_arg(argv[++i], opt.sharpen) || opt.sharpen < 0.0f) {
+                std::cerr << "Ungueltiger Wert fuer --sharpen (>= 0 erwartet).\n"; return 2;
+            }
+        } else if (!a.empty() && a[0] == '-') {
             std::cerr << "Unbekannte Option: " << a << "\n"; return 2;
         } else {
             opt.positional.push_back(a);
@@ -412,8 +481,9 @@ int main(int argc, char** argv) {
     if (output_arg.empty() && input_specs.size() >= 2) {
         std::string last = input_specs.back();
         std::string ext = to_lower(fs::path(last).extension().string());
-        if (last.find('*') == std::string::npos && !fs::is_directory(last) &&
-            (ext == ".pdf" || ext == ".jb2" || ext == ".jbig2" || ext == ".pbm" || (!fs::exists(last) && ext == ".png"))) {
+        std::error_code ec;
+        if (last.find('*') == std::string::npos && !fs::is_directory(last, ec) &&
+            (ext == ".pdf" || ext == ".jb2" || ext == ".jbig2" || (!fs::exists(last, ec) && (ext == ".png" || ext == ".pbm")))) {
             output_arg = fs::path(last);
             input_specs.pop_back();
         }
@@ -452,7 +522,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    fs::path exe_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
+    fs::path exe_dir = get_executable_dir(argc > 0 ? argv[0] : nullptr);
     sd::Jbig2Lib jb2;
     int cpus = sd::resolve_threads(0);
     bool do_parallel = (tasks.size() > 1) && opt.parallel;
@@ -517,8 +587,16 @@ int main(int argc, char** argv) {
                 std::cerr << "Multi-Page JBIG2 Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1;
             }
             std::ofstream ofs(abs_out, std::ios::binary);
+            if (!ofs) {
+                jb2.free_buffer(out_buf);
+                std::cerr << "JBIG2-Speicherfehler: " << abs_out.string() << "\n"; return 1;
+            }
             ofs.write(reinterpret_cast<const char*>(out_buf), static_cast<std::streamsize>(out_sz));
+            ofs.close();
             jb2.free_buffer(out_buf);
+            if (ofs.fail()) {
+                std::cerr << "JBIG2-Speicherfehler: " << abs_out.string() << "\n"; return 1;
+            }
         }
         auto t_end = Clock::now();
         std::cout << "[" << results[0].backend << " | " << opt.method_name << " | " << tasks.size() << " Seiten] "
@@ -535,15 +613,24 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& r = results[i];
         std::string page_sfx;
-        if (tasks[i].total_in_file > 1) {
+        if (tasks[i].total_in_file > 1 || (!output_arg.empty() && tasks.size() > 1)) {
             char pbuf[16];
-            std::snprintf(pbuf, sizeof(pbuf), "_p%03d", tasks[i].page_index + 1);
+            std::snprintf(pbuf, sizeof(pbuf), "_p%03zu", tasks.size() > 1 && tasks[i].total_in_file <= 1 ? (i + 1) : static_cast<size_t>(tasks[i].page_index + 1));
             page_sfx = pbuf;
         }
-        fs::path target = (!output_arg.empty() && tasks.size() == 1)
-            ? output_arg
-            : (tasks[i].source_path.parent_path() /
-               (tasks[i].source_path.stem().string() + page_sfx + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png"));
+        fs::path target;
+        if (!output_arg.empty()) {
+            if (tasks.size() == 1) {
+                target = output_arg;
+            } else {
+                std::string ext_out = output_arg.extension().string();
+                if (ext_out.empty()) ext_out = ".png";
+                target = output_arg.parent_path() / (output_arg.stem().string() + page_sfx + ext_out);
+            }
+        } else {
+            target = tasks[i].source_path.parent_path() /
+                (tasks[i].source_path.stem().string() + page_sfx + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png");
+        }
         target = next_available_path(fs::absolute(target));
         std::string ext = to_lower(target.extension().string());
 
@@ -552,10 +639,14 @@ int main(int argc, char** argv) {
             if (!sd::write_png_1bit(target, r.packed.data(), r.width, r.height, r.dpi_x, r.dpi_y)) {
                 std::cerr << "PNG-Speicherfehler: " << target.string() << "\n"; return 1;
             }
+        /* Raw-PBM (P4) vorerst auskommentiert (kaum praktischer Nutzen, wird spaeter entfernt):
         } else if (ext == ".pbm") {
             if (!sd::write_pbm_1bit(target, r.packed.data(), r.width, r.height)) {
                 std::cerr << "PBM-Speicherfehler: " << target.string() << "\n"; return 1;
             }
+        */
+        } else if (ext == ".pbm") {
+            std::cerr << "PBM-Ausgabe ist vorerst deaktiviert (bitte .png, .jb2 oder .pdf verwenden).\n"; return 1;
         } else if (ext == ".jb2" || ext == ".jbig2" || ext == ".pdf") {
             if (!jb2.load(exe_dir)) { std::cerr << "Fehler: jbig2_wic.dll / libjbig2.so nicht gefunden.\n"; return 1; }
             uint8_t* out_buf = nullptr;
@@ -583,14 +674,24 @@ int main(int argc, char** argv) {
                     std::cerr << "JBIG2 Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1;
                 }
                 std::ofstream ofs(target, std::ios::binary);
+                if (!ofs) {
+                    jb2.free_buffer(out_buf);
+                    std::cerr << "JBIG2-Speicherfehler: " << target.string() << "\n"; return 1;
+                }
                 ofs.write(reinterpret_cast<const char*>(out_buf), static_cast<std::streamsize>(out_sz));
+                ofs.close();
                 jb2.free_buffer(out_buf);
+                if (ofs.fail()) {
+                    std::cerr << "JBIG2-Speicherfehler: " << target.string() << "\n"; return 1;
+                }
             }
         } else {
             std::cerr << "Nicht unterstuetztes Ausgabeformat: " << ext << "\n"; return 1;
         }
         auto t_sv1 = Clock::now();
-        double kb = static_cast<double>(fs::file_size(target)) / 1024.0;
+        std::error_code sz_ec;
+        auto fsz = fs::file_size(target, sz_ec);
+        double kb = sz_ec ? 0.0 : (static_cast<double>(fsz) / 1024.0);
         std::cout << "[" << r.backend << " | " << opt.method_name << "] Gespeichert: "
                   << target.string() << " (" << kb << " KB)\n";
         if (opt.profile) {
