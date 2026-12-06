@@ -1,12 +1,17 @@
 # smart-dither
 
+> [!NOTE]
+> [![Latest Release](https://img.shields.io/github/v/release/cookie667-gh/smart-dither?label=Latest%20Release)](https://github.com/cookie667-gh/smart-dither/releases/latest) — Single-TU stb I/O encapsulation (sd_image_io), structure-aware 1-bit dithering & JBIG2/PDF export.
+
+![Version](https://img.shields.io/badge/version-v8.2.0-blue)
+
 **High-performance, structure-aware 1-bit document dithering and JBIG2/PDF pipeline in C++20.**
 
 `smart-dither` converts grayscale and color document scans into crisp, archive-grade 1-bit bitmaps. It combines **RLSA text/halftone segmentation** with **Sign-Lap-SF4 structure-aware error diffusion** (default) and optional **2-pass Constrained DBS** (`--hq`) refinement — delivering sharp, halo-free text alongside smooth halftones.
 
 ---
 
-## Key Features (v8.1.0)
+## Key Features (v8.2.0)
 
 | Feature | Details |
 |---|---|
@@ -14,7 +19,7 @@
 | **Structure-Aware Default** | Fast 1-pass Sign-Lap-SF4 diffusion with isotropic edge preservation and anti-clumping |
 | **High-Quality (`--hq`)** | 2-pass Constrained Direct Binary Search (DBS) with lossless row-skipping on text/white space |
 | **1-Bit Fast-Path** | Automatically detects pre-binarized scans and bypasses RLSA/dithering (0-bit diff, ~10× speedup) |
-| **Broad Input Support** | PNG, JPEG, BMP, TGA, PNM, **Single- & Multi-Page TIFF** (Raw, PackBits, LZW, Deflate), and **direct folder input** with natural sorting |
+| **Broad Input Support** | PNG, JPEG, BMP, **Single- & Multi-Page TIFF** (Raw, PackBits, LZW, Deflate), and **direct folder input** with natural sorting |
 | **Direct Export Formats** | True 1-bit PNG (with `pHYs` DPI), Single/Multi-Page `.jb2`, and Multi-Page `.pdf` (via optional `jbig2_wic.dll` / `libjbig2.so` from [jbig2-tools](https://github.com/cookie667-gh/jbig2-tools)) |
 | **Document Preprocessing** | `--deskew` (+-5 deg straightening) and `--clean-borders` (removes scan borders, hole punches, and corner staples) |
 | **Automatic A4 PDF Fitting** | Automatically enabled for `.pdf` output (`--no-fit` to disable): centers pages <= A4 at native DPI with white borders; downscales oversized pages in 8-bit Catmull-Rom prior to dithering |

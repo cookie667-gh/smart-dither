@@ -1,3 +1,10 @@
+## [8.2.0] - 2026-12-06
+
+### Changed
+- Encapsulated stb_image, stb_image_resize2, and stb_image_write into a single translation unit (src/sd_image_io.cpp) with sd:: wrappers (decode_gray8_from_memory, esize_gray8_catmullrom, zlib_compress_buffer, zlib_decode_buffer).
+- Updated sd_png1bit.hpp and sd_tiff.hpp to use sd:: wrappers instead of direct stb_* calls/macros.
+- Removed unused TGA and PNM (PBM/PGM/PPM) input formats and disabled unused stb_image format decoders (STBI_NO_GIF, STBI_NO_PSD, STBI_NO_TGA, STBI_NO_PNM).
+- Bumped project version to 8.2.0.
 ## [8.1.0] - 2026-12-01
 ### Added
 - **--deskew**: Automatic document page straightening (+-5 deg) using vertical gradient projection variance with subpixel 3-tap smoothing and strict confidence safeguards.

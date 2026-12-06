@@ -5,9 +5,9 @@
 #include <cstring>
 #include <string>
 #include <unordered_set>
-#include <vector>
+#include "sd_image_io.hpp"
 
-#include "stb_image.h"
+#include <vector>
 
 namespace sd {
 
@@ -280,15 +280,9 @@ inline bool decode_tiff_pages(const std::vector<uint8_t>& bytes, std::vector<Dec
                 if (scnt > static_cast<size_t>(INT_MAX) || expect > static_cast<size_t>(INT_MAX)) {
                     err = "TIFF: Deflate-Strip zu gross."; return false;
                 }
-                int zout = 0;
-                char* dec = stbi_zlib_decode_malloc_guesssize_headerflag(
-                    reinterpret_cast<const char*>(sptr), static_cast<int>(scnt), static_cast<int>(expect), &zout, 1);
-                if (!dec || zout <= 0) {
-                    if (dec) stbi_image_free(dec);
+                if (!sd::zlib_decode_buffer(sptr, scnt, static_cast<int>(expect), true, strip_raw) || strip_raw.empty()) {
                     err = "TIFF: Deflate-Dekompression fehlgeschlagen."; return false;
                 }
-                strip_raw.assign(reinterpret_cast<uint8_t*>(dec), reinterpret_cast<uint8_t*>(dec) + zout);
-                stbi_image_free(dec);
             } else {
                 err = "TIFF: Kompression " + std::to_string(comp) + " nicht unterstuetzt (unterstuetzt: Raw/PackBits/LZW/Deflate).";
                 return false;

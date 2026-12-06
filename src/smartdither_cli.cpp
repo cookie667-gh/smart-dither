@@ -2,18 +2,7 @@
 #include "sd_parallel.hpp"
 #include "sd_preprocess.hpp"
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_HDR
-#define STBI_NO_PIC
-#include "stb_image.h"
-#undef STB_IMAGE_IMPLEMENTATION
-
-#define STB_IMAGE_RESIZE_IMPLEMENTATION
-#include "stb_image_resize2.h"
-
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
-#undef STB_IMAGE_WRITE_IMPLEMENTATION
+#include "sd_image_io.hpp"
 
 #include "sd_png1bit.hpp"
 #include "sd_jbig2_dyn.hpp"
@@ -72,7 +61,7 @@ static std::string to_lower(std::string s) {
 static bool is_supported_image_ext(const fs::path& p) {
     std::string e = to_lower(p.extension().string());
     return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" ||
-           e == ".tif" || e == ".tiff" || e == ".pbm" || e == ".pgm" || e == ".ppm" || e == ".tga";
+           e == ".tif" || e == ".tiff";
 }
 
 static bool natural_less(const fs::path& pa, const fs::path& pb) {
@@ -247,8 +236,7 @@ static PageResult dither_gray_page(
     if (opt.upscale_2x) {
         int nw = w * 2, nh = h * 2;
         std::vector<uint8_t> up(static_cast<size_t>(nw) * static_cast<size_t>(nh));
-        stbir_resize(gray.data(), w, h, w, up.data(), nw, nh, nw,
-                     STBIR_1CHANNEL, STBIR_TYPE_UINT8, STBIR_EDGE_CLAMP, STBIR_FILTER_CATMULLROM);
+        sd::resize_gray8_catmullrom(gray.data(), w, h, w, up.data(), nw, nh, nw);
         gray.swap(up);
         w = nw; h = nh;
         dx *= 2.0f; dy *= 2.0f;
@@ -264,9 +252,7 @@ static PageResult dither_gray_page(
             std::vector<uint8_t> canvas(static_cast<size_t>(a4_w) * static_cast<size_t>(a4_h), 255);
             int ox = (a4_w - nw) / 2;
             int oy = (a4_h - nh) / 2;
-            stbir_resize(gray.data(), w, h, w,
-                         canvas.data() + static_cast<size_t>(oy) * a4_w + ox, nw, nh, a4_w,
-                         STBIR_1CHANNEL, STBIR_TYPE_UINT8, STBIR_EDGE_CLAMP, STBIR_FILTER_CATMULLROM);
+            sd::resize_gray8_catmullrom(gray.data(), w, h, w, canvas.data() + static_cast<size_t>(oy) * a4_w + ox, nw, nh, a4_w);
             gray.swap(canvas);
             w = a4_w; h = a4_h;
         } else if (w != a4_w || h != a4_h) {
@@ -357,39 +343,13 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
     float rx = 0.0f, ry = 0.0f;
     sd::read_image_dpi(file_bytes, rx, ry);
 
-    int info_w = 0, info_h = 0, info_comp = 0;
-    bool has_alpha = stbi_info_from_memory(file_bytes.data(), static_cast<int>(file_bytes.size()), &info_w, &info_h, &info_comp)
-                     && (info_comp == 2 || info_comp == 4);
-    int w = 0, h = 0, comp = 0;
-    int req_comp = has_alpha ? 0 : 1;
-    unsigned char* decoded = stbi_load_from_memory(file_bytes.data(), static_cast<int>(file_bytes.size()), &w, &h, &comp, req_comp);
-    if (!decoded || w <= 0 || h <= 0) {
-        res.err = "Bild-Dekodierung fehlgeschlagen: " + task.source_path.string();
+    std::vector<uint8_t> gray;
+    int w = 0, h = 0;
+    std::string decode_err;
+    if (!sd::decode_gray8_from_memory(file_bytes.data(), file_bytes.size(), gray, w, h, decode_err)) {
+        res.err = "Bild-Dekodierung fehlgeschlagen (" + task.source_path.string() + "): " + decode_err;
         return res;
     }
-
-    std::vector<uint8_t> gray(static_cast<size_t>(w) * static_cast<size_t>(h));
-    const size_t npix = gray.size();
-    if (req_comp == 1 || comp == 1) {
-        std::memcpy(gray.data(), decoded, npix);
-    } else if (comp == 2) {
-        for (size_t i = 0; i < npix; ++i) {
-            int g = decoded[2 * i], a = decoded[2 * i + 1];
-            gray[i] = static_cast<uint8_t>((g * a + 255 * (255 - a) + 127) / 255);
-        }
-    } else if (comp == 3) {
-        for (size_t i = 0; i < npix; ++i) {
-            int r = decoded[3 * i], g = decoded[3 * i + 1], b = decoded[3 * i + 2];
-            gray[i] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
-        }
-    } else {
-        for (size_t i = 0; i < npix; ++i) {
-            int r = decoded[4 * i], g = decoded[4 * i + 1], b = decoded[4 * i + 2], a = decoded[4 * i + 3];
-            int l = (77 * r + 150 * g + 29 * b + 128) >> 8;
-            gray[i] = static_cast<uint8_t>((l * a + 255 * (255 - a) + 127) / 255);
-        }
-    }
-    stbi_image_free(decoded);
     file_bytes.clear(); file_bytes.shrink_to_fit();
 
     return dither_gray_page(std::move(gray), w, h, rx, ry, opt, max_bands, t0);
@@ -397,9 +357,9 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
 
 static void print_help() {
     std::cout <<
-        "smart-dither v8.1.0 (Standalone C++20 Zero-Dependency CLI)\n"
+        "smart-dither v8.2.0 (Standalone C++20 Zero-Dependency CLI)\n"
         "Usage: smart-dither <input(s)|folder> [output.(png|jb2|pdf)] [options]\n\n"
-        "Inputs: PNG, JPEG, BMP, TGA, PNM, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
+        "Inputs: PNG, JPEG, BMP, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
         "Default: Structure-Aware (Sign-Lap-SF4); --fit-a4 is automatic for PDF output.\n\n"
         "Options:\n"
         "  -o, --output <path>  Explicit output file path\n"
@@ -437,7 +397,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_help(); return 0; }
-        else if (a == "--version") { std::cout << "smart-dither 8.1.0 (C++20 /MT)\n"; return 0; }
+        else if (a == "--version") { std::cout << "smart-dither 8.2.0 (C++20 /MT)\n"; return 0; }
         else if (a == "--sa") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; }
         else if (a == "--hq") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; opt.hq_dbs = true; }
         else if (a == "--fs") { opt.mode = SD_METHOD_FS; opt.method_name = "floyd_steinberg"; opt.hq_dbs = false; }

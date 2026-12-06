@@ -1,4 +1,4 @@
-/* smartdither_core.cpp - Version v8.1.0
+/* smartdither_core.cpp - Version v8.2.0
  * All-in-One C++20 Pipeline:
  *   1) sd_build_rlsa_mask(): Single-Scratch-Block + Run-Length 4-Conn CCL + Symmetric Fast-Path Gaussian
  *   2) sd_process_pipeline(): uint8 Input, Direct Half-Res Masking, Integer-Text-De-Aliasing,

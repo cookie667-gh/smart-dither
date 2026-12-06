@@ -1,0 +1,87 @@
+# --- Abhängigkeiten & Paketmanager ---
+node_modules/
+.pnp/
+.pnp.js
+vendor/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Lockfiles (große Dateien mit geringem Mehrwert für Kontext) ---
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+bun.lockb
+poetry.lock
+Pipfile.lock
+Cargo.lock
+composer.lock
+
+# --- Build-, Dist- & Framework-Artefakte ---
+dist/
+build/
+out/
+.next/
+.nuxt/
+.svelte-kit/
+.output/
+.vercel/
+.turbo/
+coverage/
+*.min.js
+*.min.css
+*.map
+
+# --- IDE-, System- & Log-Dateien ---
+.git/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+logs/
+tmp/
+temp/
+
+# --- Datenbanken, Dumps & große Datenbestände ---
+*.sqlite
+*.sqlite3
+*.db
+*.sql
+*.csv
+*.parquet
+*.dump
+
+# --- Binär- & Mediendateien ---
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
+*.svg
+*.mp4
+*.mp3
+*.wav
+*.pdf
+*.zip
+*.tar.gz
+*.exe
+*.dll
+*.woff
+*.woff2
+*.ttf
+
+# --- Sensible Dateien (zusätzlich zur AGENTS.md-Regel) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+# --- Projektbezogene Testdaten & Third-Party ---
+Test/
+third_party/

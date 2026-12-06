@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(smart_dither VERSION 8.1.0 LANGUAGES CXX)
+project(smart_dither VERSION 8.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +22,10 @@ set_target_properties(smartdither_core PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
 )
 
-add_executable(smart-dither src/smartdither_cli.cpp)
+add_executable(smart-dither
+    src/smartdither_cli.cpp
+    src/sd_image_io.cpp
+)
 target_include_directories(smart-dither PRIVATE include third_party)
 target_link_libraries(smart-dither PRIVATE smartdither_core_static)
 

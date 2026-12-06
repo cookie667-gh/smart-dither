@@ -7,7 +7,7 @@
 #include <fstream>
 #include <vector>
 
-#include "stb_image_write.h"
+#include "sd_image_io.hpp"
 
 namespace sd {
 
@@ -130,12 +130,11 @@ inline bool write_png_1bit(
         std::memcpy(dst + 1, packed_1bit + static_cast<size_t>(y) * row_bytes, static_cast<size_t>(row_bytes));
     }
 
-    int zlen = 0;
-    unsigned char* zbuf = stbi_zlib_compress(raw.data(), static_cast<int>(raw.size()), &zlen, 5);
-    if (!zbuf || zlen <= 0) return false;
+    std::vector<uint8_t> zbuf;
+    if (!sd::zlib_compress_buffer(raw.data(), raw.size(), 5, zbuf) || zbuf.empty()) return false;
 
     std::vector<uint8_t> png;
-    png.reserve(static_cast<size_t>(zlen) + 128);
+    png.reserve(zbuf.size() + 128);
     static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     png.insert(png.end(), sig, sig + 8);
 
@@ -154,8 +153,7 @@ inline bool write_png_1bit(
         1
     };
     append_png_chunk(png, "pHYs", phys, 9);
-    append_png_chunk(png, "IDAT", zbuf, static_cast<uint32_t>(zlen));
-    STBIW_FREE(zbuf);
+    append_png_chunk(png, "IDAT", zbuf.data(), static_cast<uint32_t>(zbuf.size()));
     append_png_chunk(png, "IEND", nullptr, 0);
 
     std::ofstream f(out_path, std::ios::binary);
