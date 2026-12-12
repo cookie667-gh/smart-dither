@@ -49,6 +49,7 @@ smart-dither photo_page.png out_hq.png --hq
 | `-o, --output <path>` | Explicit output file path (`.png`, `.jb2`, `.pdf`) |
 | `--deskew` | Straighten pages (+-5 deg, projection variance + confidence check) |
 | `--clean-borders` | Clean borders, hole punches and staples (whiteout outside content box) |
+| `--clean-paper` | Experimental, content-protected cleanup of corroborated printer marks and toner groups at 300 dpi |
 | `--hq` | High-quality 2-pass Constrained DBS refinement |
 | `--fs` | Classic Floyd-Steinberg dithering |
 | `--burkes` | Burkes error diffusion |
@@ -59,6 +60,16 @@ smart-dither photo_page.png out_hq.png --hq
 | `--fast` / `--lossy-safe` | JBIG2 encoder profiles (`flags=16` Fast / `flags=6` Xerox-safe) |
 | `--profile` | Print per-stage timing breakdown |
 | `--version` / `-h, --help` | Print version or help message |
+
+---
+
+## Paper Cleanup
+
+```bash
+smart-dither scan.png cleaned.png --clean-paper
+```
+
+The optional C++ pass analyzes the 8-bit scan and whitens approved pixels in the final 1-bit page before export. It is calibrated for grayscale pages around 300 dpi and preserves uncertain marks. [Algorithm, limits and mask comparison](docs/paper-cleanup.md)
 
 ---
 

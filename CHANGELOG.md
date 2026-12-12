@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Added
+- Native opt-in `--clean-paper` postprocessing for corroborated roller marks and small toner groups in 300 dpi grayscale scans.
+- Documented the local content protection and the RLSA text and halftone mask comparison.
+
 ## [8.2.0] - 2026-12-06
 
 ### Changed

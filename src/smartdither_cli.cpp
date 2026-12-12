@@ -1,4 +1,5 @@
 #include "smartdither_c_api.h"
+#include "sd_paper_cleanup.hpp"
 #include "sd_parallel.hpp"
 #include "sd_preprocess.hpp"
 
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -157,6 +159,7 @@ struct Options {
     bool fit_a4_explicit = false;
     bool deskew = false;
     bool clean_borders = false;
+    bool clean_paper = false;
     bool clean_shadows = false;
     bool fast_jb2 = false;
     bool lossy_safe = false;
@@ -182,6 +185,7 @@ struct PageResult {
     float dpi_y = 300.0f;
     std::string backend;
     double ms_pre = 0.0, ms_prep = 0.0, ms_rlsa = 0.0, ms_core = 0.0;
+    std::size_t paper_removed = 0;
     bool ok = false;
     std::string err;
 };
@@ -221,6 +225,8 @@ static PageResult dither_gray_page(
     }
     float dx = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dx > 0.0f ? raw_dx : 300.0f);
     float dy = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dy > 0.0f ? raw_dy : dx);
+    bool paper_at_scale = opt.clean_paper && !opt.upscale_2x &&
+                          std::fabs(dx - 300.0f) <= 2.0f && std::fabs(dy - 300.0f) <= 2.0f;
     if (opt.dpi_override <= 0.0f && opt.fit_a4 && (std::fabs(dx - 72.0f) < 1.0f || std::fabs(dx - 96.0f) < 1.0f)) {
         dx = dy = 300.0f;
     }
@@ -250,6 +256,7 @@ static PageResult dither_gray_page(
         int a4_w = static_cast<int>(std::lround(8.267716535 * dx));
         int a4_h = static_cast<int>(std::lround(11.692913386 * dy));
         if (w > a4_w || h > a4_h) {
+            paper_at_scale = false;
             double sc = std::min(static_cast<double>(a4_w) / w, static_cast<double>(a4_h) / h);
             int nw = std::max(1, static_cast<int>(std::lround(w * sc)));
             int nh = std::max(1, static_cast<int>(std::lround(h * sc)));
@@ -315,6 +322,14 @@ static PageResult dither_gray_page(
         res.err = "Dithering-Pipeline fehlgeschlagen.";
         return res;
     }
+    if (paper_at_scale) {
+        try {
+            res.paper_removed = sd::clean_paper(gray, res.packed, w, h);
+        } catch (const std::bad_alloc&) {
+            res.err = "Papierbereinigung fehlgeschlagen (Speicherfehler).";
+            return res;
+        }
+    }
     auto t_core = Clock::now();
 
     res.ms_pre  = ms_since(t_pre0, t_pre1);
@@ -368,6 +383,7 @@ static void print_help() {
         "Options:\n"
         "  -o, --output <path>  Explicit output file path\n"
         "  --deskew             Straighten pages (+-5 deg, projection variance + confidence check)\n"
+        "  --clean-paper        Conservatively clear corroborated paper marks (300 dpi)\n"
         "  --clean-borders      Clean borders, hole punches and staples (whiteout outside content box)\n"
         "  --clean-shadows      Lift flat background shadows while guarding local detail contrast\n"
         "  --hq                 High-quality 2-pass Constrained DBS refinement\n"
@@ -409,6 +425,7 @@ int main(int argc, char** argv) {
         else if (a == "--burkes") { opt.mode = SD_METHOD_BURKES; opt.method_name = "burkes"; opt.hq_dbs = false; }
         else if (a == "--bayer4") { opt.mode = SD_METHOD_BAYER4; opt.method_name = "bayer4"; opt.hq_dbs = false; }
         else if (a == "--deskew") opt.deskew = true;
+        else if (a == "--clean-paper") opt.clean_paper = true;
         else if (a == "--clean-borders") opt.clean_borders = true;
         else if (a == "--clean-shadows") opt.clean_shadows = true;
         else if (a == "--fit-a4") { opt.fit_a4 = true; opt.fit_a4_explicit = true; }
@@ -515,6 +532,12 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].ok) { std::cerr << "Fehler: " << results[i].err << "\n"; return 1; }
+    }
+
+    if (opt.clean_paper) {
+        std::size_t removed = 0;
+        for (const auto& page : results) removed += page.paper_removed;
+        std::cout << "Papierbereinigung: " << removed << " Pixel auf Weiss gesetzt.\n";
     }
 
     int jb2_flags = compute_jbig2_flags(opt);
