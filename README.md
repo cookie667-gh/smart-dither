@@ -3,7 +3,7 @@
 > [!NOTE]
 > [![Latest Release](https://img.shields.io/github/v/release/cookie667-gh/smart-dither?label=Latest%20Release)](https://github.com/cookie667-gh/smart-dither/releases/latest) — Single-TU stb I/O encapsulation (sd_image_io), structure-aware 1-bit dithering & JBIG2/PDF export.
 
-![Version](https://img.shields.io/badge/version-v8.2.0-blue)
+![Version](https://img.shields.io/badge/version-v0.8.3-blue)
 
 **High-performance, structure-aware 1-bit document dithering and JBIG2/PDF pipeline in C++20.**
 
@@ -11,7 +11,7 @@
 
 ---
 
-## Key Features (v8.2.0)
+## Key Features (v0.8.3)
 
 | Feature | Details |
 |---|---|

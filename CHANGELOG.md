@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.8.3]
 
 ### Added
 - Native opt-in `--clean-paper` postprocessing for corroborated roller marks and small toner groups in 300 dpi grayscale scans.

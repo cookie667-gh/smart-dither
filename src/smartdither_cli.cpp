@@ -376,7 +376,7 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
 
 static void print_help() {
     std::cout <<
-        "smart-dither v8.2.0 (Standalone C++20 Zero-Dependency CLI)\n"
+        "smart-dither v0.8.3 (Standalone C++20 Zero-Dependency CLI)\n"
         "Usage: smart-dither <input(s)|folder> [output.(png|jb2|pdf)] [options]\n\n"
         "Inputs: PNG, JPEG, BMP, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
         "Default: Structure-Aware (Sign-Lap-SF4); --fit-a4 is automatic for PDF output.\n\n"
@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_help(); return 0; }
-        else if (a == "--version") { std::cout << "smart-dither 8.2.0 (C++20 /MT)\n"; return 0; }
+        else if (a == "--version") { std::cout << "smart-dither 0.8.3 (C++20 /MT)\n"; return 0; }
         else if (a == "--sa") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; }
         else if (a == "--hq") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; opt.hq_dbs = true; }
         else if (a == "--fs") { opt.mode = SD_METHOD_FS; opt.method_name = "floyd_steinberg"; opt.hq_dbs = false; }
