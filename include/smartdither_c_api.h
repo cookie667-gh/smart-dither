@@ -49,7 +49,9 @@ SD_API int sd_pack_1bit_if_binary(
     int height
 );
 
-/* C++20 RLSA Text/Halftone Mask on half-resolution grid (tm_w = (w+1)/2, tm_h = (h+1)/2) */
+/* Half-resolution RLSA rendering mask (tm_w = (w+1)/2, tm_h = (h+1)/2).
+ * A value of 1 selects hard text binarization; 0 selects dithering, including for gray text.
+ */
 SD_API int sd_build_rlsa_mask(
     const uint8_t* img_u8,
     uint8_t* tm_half_out,

@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <memory>
+#include <new>
 
 
 static const float BAYER4[4][4] = {
@@ -242,7 +244,9 @@ typedef struct {
     int lbl;
 } RlRun;
 
-static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w, int nthr) {
+static int ccl_rl(const uint8_t* bin, int32_t* labels, int h, int w, int nthr,
+                  bool connect_diagonals = false) {
+    const int diagonal_reach = connect_diagonals ? 1 : 0;
     if (h <= 0 || w <= 0) return 0;
     size_t max_runs_row = (size_t)w / 2 + 3;
     RlRun* prev_runs = (RlRun*)malloc(max_runs_row * sizeof(RlRun));
@@ -282,11 +286,11 @@ static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w, int n
         for (int c = 0; c < n_curr; c++) {
             int cx0 = curr_runs[c].x0;
             int cx1 = curr_runs[c].x1;
-            while (p < n_prev && prev_runs[p].x1 <= cx0) p++;
+            while (p < n_prev && prev_runs[p].x1 + diagonal_reach <= cx0) p++;
 
             int lbl = 0;
             int q = p;
-            while (q < n_prev && prev_runs[q].x0 < cx1) {
+            while (q < n_prev && prev_runs[q].x0 < cx1 + diagonal_reach) {
                 int r_up = uf_find(parent, prev_runs[q].lbl);
                 if (lbl == 0) {
                     lbl = r_up;
@@ -349,6 +353,251 @@ static int ccl_4conn_rl(const uint8_t* bin, int32_t* labels, int h, int w, int n
     free(prev_runs);
     free(curr_runs);
     return num_comp;
+}
+
+struct TextComponent {
+    int left = INT_MAX, top = INT_MAX, right = -1, bottom = -1;
+    int area = 0;
+    int anchor_pixels = 0;
+    int dark_pixels = 0;
+    int ink_seed_cells = 0;
+    bool plausible = false;
+    bool anchor = false;
+    int line_components = 0;
+    int line_ink_seed_cells = 0;
+    int line_seeded_components = 0;
+    bool line_has_anchor = false;
+    bool recover = false;
+    int tone_line = 0;
+    size_t tone_samples = 0;
+    size_t below_gray = 0;
+    size_t through_gray = 0;
+    bool preserve_gray = false;
+};
+
+static bool in_same_text_line(const TextComponent& left, const TextComponent& right, int scale) {
+    const int lh = left.bottom - left.top + 1;
+    const int rh = right.bottom - right.top + 1;
+    const int height = std::min(lh, rh);
+    if (std::max(lh, rh) > 2 * height) return false;
+    const int gap = right.left - left.right;
+    if (gap <= 0 || gap > std::max(10 * scale, 2 * height)) return false;
+    const int tolerance = std::max(scale, height / 5);
+    return std::abs(left.bottom - right.bottom) <= tolerance ||
+           std::abs(left.top - right.top) <= tolerance;
+}
+
+static bool belongs_to_confirmed_line(int id, const TextComponent* components,
+                                      const int* parents) {
+    const auto& line = components[parents[id]];
+    const bool anchored = line.line_components >= 4 && line.line_has_anchor;
+    // A longer line can confirm its own text evidence when subsampling missed
+    // the dark strokes. Require full-resolution ink in separate components.
+    const bool independently_seeded = line.line_components >= 6 &&
+                                      line.line_ink_seed_cells >= 6 &&
+                                      line.line_seeded_components >= 2;
+    return components[id].plausible && (anchored || independently_seeded);
+}
+
+static int detached_text_mark_line(const TextComponent& mark, const TextComponent* components,
+                                  const int* parents, const int32_t* labels, int w, int h,
+                                  int scale) {
+    const int width = mark.right - mark.left + 1;
+    const int height = mark.bottom - mark.top + 1;
+    if (height > 6 * scale || width > 6 * scale || mark.area < scale ||
+        mark.dark_pixels < (mark.area + 3) / 4) return 0;
+
+    // Restore dots and accents only immediately above a confirmed stem.
+    const int last_y = std::min(h - 1, mark.bottom + std::max(3 * scale, height));
+    const int x0 = std::max(0, mark.left - scale);
+    const int x1 = std::min(w - 1, mark.right + scale);
+    for (int y = mark.bottom + 1; y <= last_y; ++y) {
+        const int32_t* row = labels + (size_t)y * w;
+        for (int x = x0; x <= x1; ++x) {
+            const int id = row[x];
+            if (!id || !belongs_to_confirmed_line(id, components, parents)) continue;
+            const auto& stem = components[id];
+            if (stem.top > mark.bottom && stem.bottom - stem.top + 1 >= 2 * height) return parents[id];
+        }
+    }
+    return 0;
+}
+
+static int recover_text_components(const uint8_t* image, int width, int height, float scale_inv,
+                                   const float* background, const uint8_t* anchors,
+                                   uint8_t* candidates, int32_t* labels, float* intensity,
+                                   uint8_t* text, int scale, int threads) {
+    const int h = (height + 1) / 2, w = (width + 1) / 2;
+    sd::parallel_for_rows(h, threads, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* upper = image + (size_t)(2 * y) * width;
+            const uint8_t* lower = image + (size_t)std::min(2 * y + 1, height - 1) * width;
+            for (int x = 0; x < w; ++x) {
+                const int left = 2 * x;
+                const int right = std::min(left + 1, width - 1);
+                const size_t i = (size_t)y * w + x;
+                const int sum = upper[left] + upper[right] + lower[left] + lower[right];
+                const float mean = std::min(sum * (0.25f * scale_inv), 1.0f);
+                const float darkest = std::min({upper[left], upper[right], lower[left], lower[right]})
+                                      * scale_inv;
+                intensity[i] = mean;
+                // Keep antialiased cells only when at least one source pixel
+                // has enough ink for text rendering.
+                const bool candidate = darkest < 0.46f && mean < 0.62f &&
+                                       (mean < 0.36f || background[i] - mean > 0.12f);
+                candidates[i] = candidate ? (darkest < 0.205f ? 2 : 1) : 0;
+            }
+        }
+    });
+    const int count = ccl_rl(candidates, labels, h, w, threads, true);
+    if (count <= 0) return count;
+    const std::unique_ptr<TextComponent[]> components(
+        new (std::nothrow) TextComponent[(size_t)count + 1]);
+    const std::unique_ptr<int[]> parents(new (std::nothrow) int[(size_t)count + 1]);
+    if (!components || !parents) return -1;
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t i = (size_t)y * w + x;
+            const int id = labels[i];
+            if (!id) continue;
+            auto& box = components[id];
+            box.left = std::min(box.left, x);
+            box.right = std::max(box.right, x);
+            box.top = std::min(box.top, y);
+            box.bottom = y;
+            ++box.area;
+            box.anchor_pixels += anchors[i] != 0;
+            box.dark_pixels += intensity[i] < 0.35f;
+            box.ink_seed_cells += candidates[i] == 2;
+        }
+    }
+    for (int id = 1; id <= count; ++id) {
+        auto& box = components[id];
+        parents[id] = id;
+        const int dx = box.right - box.left + 1;
+        const int dy = box.bottom - box.top + 1;
+        if (dy < 4 * scale || dy > 55 * scale || dx > 50 * scale ||
+            dx > 2 * dy || box.area < 5 * scale * scale ||
+            (2 * dx >= dy && 4 * (int64_t)box.area >= 3 * (int64_t)dx * dy)) continue;
+        // A text line on light paper has exposed background close to the
+        // glyph; dark detail inside a continuous-tone region usually doesn't.
+        const int paper_reach = std::max(2 * scale, dy / 6);
+        const auto has_paper = [&](int edge, int direction) {
+            for (int step = 1; step <= paper_reach; ++step) {
+                const int y = edge + direction * step;
+                if (y < 0 || y >= h) break;
+                int light = 0;
+                for (int x = box.left; x <= box.right; ++x) {
+                    light += intensity[(size_t)y * w + x] > 0.91f;
+                }
+                if (light * 2 >= dx) return true;
+            }
+            return false;
+        };
+        const bool paper_above = has_paper(box.top, -1);
+        const bool paper_below = has_paper(box.bottom, 1);
+        box.plausible = paper_above && paper_below;
+        box.anchor = (paper_above || paper_below) &&
+                     box.anchor_pixels >= (box.area + 3) / 4 &&
+                     box.dark_pixels >= (box.area + 3) / 4;
+    }
+    // Link separate glyph candidates along each line. A candidate may have
+    // no baseline text pixels of its own if the halftone pass rejected it.
+    for (int y = 0; y < h; ++y) {
+        const int32_t* row = labels + (size_t)y * w;
+        int previous = 0;
+        for (int x = 0; x < w; ++x) {
+            const int id = row[x];
+            if (id == 0 || id == previous) continue;
+            const auto& box = components[id];
+            if (!box.plausible && !box.anchor) continue;
+            if (previous && in_same_text_line(components[previous], box, scale)) {
+                const int left = uf_find(parents.get(), previous);
+                const int right = uf_find(parents.get(), id);
+                if (left != right) parents[std::max(left, right)] = std::min(left, right);
+            }
+            previous = id;
+        }
+    }
+    parents[0] = 0;
+    for (int id = 1; id <= count; ++id) {
+        parents[id] = uf_find(parents.get(), id);
+        auto& line = components[parents[id]];
+        line.line_components += components[id].plausible || components[id].anchor;
+        if (components[id].plausible) {
+            line.line_ink_seed_cells += components[id].ink_seed_cells;
+            line.line_seeded_components += components[id].ink_seed_cells != 0;
+        }
+        line.line_has_anchor = line.line_has_anchor || components[id].anchor;
+    }
+    for (int id = 1; id <= count; ++id) {
+        auto& box = components[id];
+        const int line = parents[id];
+        const bool confirmed = belongs_to_confirmed_line(id, components.get(), parents.get());
+        const int stem_line = confirmed ? 0
+            : detached_text_mark_line(box, components.get(), parents.get(), labels, w, h, scale);
+        box.recover = confirmed || stem_line != 0;
+        box.tone_line = box.plausible && components[line].line_components >= 4 ? line : stem_line;
+    }
+
+    // Estimate stroke tone at full resolution, excluding light paper and edge
+    // samples. Compare the lower quartile with the gray range using only the
+    // counts at its bounds; a few very dark pixels cannot set the line's tone.
+    for (int y = 0; y < height; ++y) {
+        const int32_t* row = labels + (size_t)(y / 2) * w;
+        const uint8_t* source = image + (size_t)y * width;
+        for (int x = 0; x < width; ++x) {
+            const int line = components[row[x / 2]].tone_line;
+            if (!line) continue;
+            const int value = source[x];
+            if (value >= 180 || value * scale_inv >= 0.67f) continue;
+            const float tone = (value & ~3) * scale_inv;
+            auto& stats = components[line];
+            ++stats.tone_samples;
+            stats.below_gray += tone < 0.215f;
+            stats.through_gray += tone <= 0.52f;
+        }
+    }
+    for (int id = 1; id <= count; ++id) {
+        auto& stats = components[id];
+        const size_t quartile = (stats.tone_samples + 3) / 4;
+        stats.preserve_gray = stats.tone_samples >= 12 &&
+                              stats.below_gray < quartile && stats.through_gray >= quartile;
+    }
+
+    // Reserve gray glyphs and their immediate edges for dithering. A glyph
+    // belonging to another line keeps its own rendering decision.
+    constexpr uint8_t unassigned = 0, other_line = 1, gray_line = 2;
+    sd::parallel_for_rows(h, threads, [&](int y0, int y1) {
+        for (size_t i = (size_t)y0 * w; i < (size_t)y1 * w; ++i) {
+            const int line = components[labels[i]].tone_line;
+            candidates[i] = line == 0 ? unassigned
+                                      : (components[line].preserve_gray ? gray_line : other_line);
+        }
+    });
+    sd::parallel_for_rows(h, threads, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = (size_t)y * w + x;
+                if (components[labels[i]].recover) text[i] = 1;
+                if (!text[i] || candidates[i] == other_line) continue;
+                if (candidates[i] == gray_line) {
+                    text[i] = 0;
+                    continue;
+                }
+                const int left = std::max(0, x - 1);
+                const int right = std::min(w - 1, x + 1);
+                for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1); ++yy) {
+                    if (memchr(candidates + (size_t)yy * w + left, gray_line, right - left + 1)) {
+                        text[i] = 0;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    return 0;
 }
 
 extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half_out, int width, int height, float p_white_inv, int scale_factor, int max_threads) {
@@ -420,7 +669,7 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
     erode_1d_h(buf_q1, buf_q2, qh, qw, 3 * s, nthr);
     erode_1d_v(buf_q2, buf_q1, qh, qw, 3 * s, nthr);
 
-    int n_qcomp = ccl_4conn_rl(dom_q, lbl_q, qh, qw, nthr);
+    int n_qcomp = ccl_rl(dom_q, lbl_q, qh, qw, nthr);
     if (n_qcomp < 0) {
         memset(out_tm, 0, nh);
         free(arena);
@@ -472,7 +721,7 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
         }
     });
 
-    int n_obj = ccl_4conn_rl(body_h, lbl_h, hh, hw, nthr);
+    int n_obj = ccl_rl(body_h, lbl_h, hh, hw, nthr);
     if (n_obj < 0) {
         memset(out_tm, 0, nh);
         free(arena);
@@ -480,6 +729,7 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
     }
     if (n_obj == 0) {
         memset(out_tm, 0, nh);
+        memset(char_h, 0, nh);
     } else {
         size_t nc = (size_t)n_obj + 1;
         uint8_t* has_core = (uint8_t*)calloc(nc, 1);
@@ -577,7 +827,7 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
             dilate_1d_h(char_h, tmp_h, hh, hw, 20 * s, nthr);
             dilate_1d_v(tmp_h, body_h, hh, hw, 3 * s, nthr);
 
-            int n_w = ccl_4conn_rl(body_h, lbl_h, hh, hw, nthr);
+            int n_w = ccl_rl(body_h, lbl_h, hh, hw, nthr);
             if (n_w < 0) {
                 memset(out_tm, 0, nh);
                 rc = -1;
@@ -637,6 +887,13 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
         }
         free(has_core); free(areas); free(min_y); free(max_y);
         free(min_x); free(max_x); free(keep_c); free(keep_s);
+    }
+    // The original mask supplies anchors. Recovery can add individual glyphs
+    // to confirmed lines even where the earlier halftone pass rejected them.
+    if (rc == 0) {
+        rc = recover_text_components(img_u8, width, height, scale_inv, local_bg, char_h,
+                                     tmp_h, lbl_h, img_h, out_tm, s, nthr);
+        if (rc != 0) memset(out_tm, 0, nh);
     }
     free(arena);
     return rc;

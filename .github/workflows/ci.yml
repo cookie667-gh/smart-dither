@@ -145,6 +145,9 @@ jobs:
           print("ALL C++20 CLI SELFTESTS PASSED!")
           EOF
 
+      - name: Run RLSA Mask Regression Test
+        run: python tests/rlsa_mask_selftest.py "${{ matrix.dll }}"
+
       - name: Package Windows Release Artifact
         if: runner.os == 'Windows'
         shell: pwsh
