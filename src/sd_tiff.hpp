@@ -61,7 +61,9 @@ struct TiffReader {
 
 inline bool decompress_packbits(const uint8_t* src, size_t slen, std::vector<uint8_t>& dst, size_t expected) {
     dst.clear();
-    dst.reserve(expected);
+constexpr size_t kMaxReserveBytes = 64u * 1024u * 1024u;
+    const size_t safe_expected = (expected > kMaxReserveBytes) ? kMaxReserveBytes : expected;
+    dst.reserve(safe_expected);
     size_t i = 0;
     while (i < slen && dst.size() < expected) {
         int8_t n = static_cast<int8_t>(src[i++]);
@@ -82,7 +84,9 @@ inline bool decompress_packbits(const uint8_t* src, size_t slen, std::vector<uin
 // TIFF LZW (MSB-first, EarlyChange=1)
 inline bool decompress_lzw(const uint8_t* src, size_t slen, std::vector<uint8_t>& dst, size_t expected) {
     dst.clear();
-    dst.reserve(expected);
+constexpr size_t kMaxReserveBytes = 64u * 1024u * 1024u;
+    const size_t safe_expected = (expected > kMaxReserveBytes) ? kMaxReserveBytes : expected;
+    dst.reserve(safe_expected);
     constexpr int CLEAR = 256;
     constexpr int EOI   = 257;
     int prefix[4096];

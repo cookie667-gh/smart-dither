@@ -94,3 +94,7 @@ cmake --build build -j
 
 BSD 3-Clause License — see `LICENSE` for details.
 
+## Zurückgestellte Experimente
+
+- **Eigener 8-Bit-Resize/Resample:** Der Versuchs-Code liegt in Test/test_resampler_ab.cpp. Er implementiert einen zeilenweisen Catmull-Rom-Resampler für ein 1-Kanal-8-Bit-Bild mit Float-Zwischenpuffer. Im damaligen Vergleich waren die Pixelwerte identisch zum Produktivpfad (MAE 0, MaxDiff 0), die eigene Implementierung war aber deutlich langsamer als die eingebundene stb_image_resize2-Bibliothek (sd::resize_gray8_catmullrom in src/sd_image_io.cpp). Für spätere Performance-Prüfungen aufbewahrt; derzeit kein Ersatzkandidat ohne wesentliche Optimierung.
+- **--clean-shadows:** Experimentelle Schattenkorrektur, derzeit defekt beziehungsweise ohne nachweisbaren Effekt auf der Testseite. Code in src/sd_preprocess.hpp und CLI-Schalter in src/smartdither_cli.cpp; für spätere Fehleranalyse vorgemerkt, nicht als verlässliche Korrektur betrachten.

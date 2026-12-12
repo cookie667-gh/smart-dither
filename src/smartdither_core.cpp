@@ -464,8 +464,10 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
                 float v = ih[x];
                 float b = bg[x];
                 uint8_t no_ht = (ht[x] == 0) ? 1 : 0;
-                cr[x] = (no_ht && v < 0.18f && (b - v) > 0.10f && b > 0.35f) ? 1 : 0;
-                br[x] = (no_ht && v < 0.55f) ? 1 : 0;
+                // Hysterese: sicherer Textkern (cr) + weicherer Kandidat fuer zusammenhaengende Glyphen
+                cr[x] = (no_ht && v < 0.22f && (b - v) > 0.08f && b > 0.32f) ? 1 : 0;
+                uint8_t weak_cand = (no_ht && v < 0.34f && (b - v) > 0.05f && b > 0.28f) ? 1 : 0;
+                br[x] = (no_ht && (weak_cand || (v < 0.42f && b > 0.30f))) ? 1 : 0;
             }
         }
     });
@@ -546,6 +548,32 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
                 }
             });
 
+            if (n_obj > 0) {
+                uint8_t* obj_has_core = (uint8_t*)calloc((size_t)n_obj + 1, 1);
+                if (obj_has_core) {
+                    for (size_t i = 0; i < nh; i++) {
+                        int oid = lbl_h[i];
+                        if (oid && core_h[i]) obj_has_core[oid] = 1;
+                    }
+                    sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
+                        for (int y = _r0; y < _r1; ++y) {
+                            const int32_t* lr = lbl_h + (size_t)y * hw;
+                            const float* ih = img_h + (size_t)y * hw;
+                            const float* bg = local_bg + (size_t)y * hw;
+                            const uint8_t* ht = ht_h + (size_t)y * hw;
+                            uint8_t* ch = char_h + (size_t)y * hw;
+                            for (int x = 0; x < hw; x++) {
+                                int oid = lr[x];
+                                if (!ch[x] && oid && obj_has_core[oid] && ht[x] == 0) {
+                                    float v = ih[x]; float b = bg[x];
+                                    if (v < 0.32f && (b - v) > 0.06f && b > 0.28f) ch[x] = 1;
+                                }
+                            }
+                        }
+                    });
+                    free(obj_has_core);
+                }
+            }
             dilate_1d_h(char_h, tmp_h, hh, hw, 20 * s, nthr);
             dilate_1d_v(tmp_h, body_h, hh, hw, 3 * s, nthr);
 
@@ -554,32 +582,39 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
                 memset(out_tm, 0, nh);
                 rc = -1;
             } else if (n_w > 0) {
-                int* aw = (int*)calloc((size_t)n_w + 1, sizeof(int));
-                uint8_t* vw = (uint8_t*)calloc((size_t)n_w + 1, 1);
-                if (!aw || !vw) {
-                    memset(out_tm, 0, nh);
-                    rc = -1;
-                } else {
-                    for (size_t i = 0; i < nh; i++) {
-                        if (lbl_h[i]) aw[lbl_h[i]]++;
-                    }
-                    int min_wa = 8 * s2;
-                    for (int id = 1; id <= n_w; id++) {
-                        if (aw[id] >= min_wa) vw[id] = 1;
-                    }
-                    sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
-                        for (int y = _r0; y < _r1; ++y) {
-                            const int32_t* lr = lbl_h + (size_t)y * hw;
-                            const uint8_t* ch = char_h + (size_t)y * hw;
-                            const uint8_t* st = stand_h + (size_t)y * hw;
-                            uint8_t* cr = core_h + (size_t)y * hw;
-                            for (int x = 0; x < hw; x++) {
-                                cr[x] = ((ch[x] && vw[lr[x]]) || st[x]) ? 1 : 0;
+                    int* aw = (int*)calloc((size_t)n_w + 1, sizeof(int));
+                    int* wc = (int*)calloc((size_t)n_w + 1, sizeof(int));
+                    uint8_t* vw = (uint8_t*)calloc((size_t)n_w + 1, 1);
+                    if (!aw || !wc || !vw) {
+                        memset(out_tm, 0, nh);
+                        rc = -1;
+                    } else {
+                        for (size_t i = 0; i < nh; i++) {
+                            int wid = lbl_h[i];
+                            if (wid) {
+                                aw[wid]++;
+                                if (char_h[i]) wc[wid]++;
                             }
                         }
-                    });
-                }
-                free(aw); free(vw);
+                        int min_wa = 8 * s2;
+                        for (int id = 1; id <= n_w; id++) {
+                            if (aw[id] >= min_wa && (wc[id] * 10 >= aw[id] * 3)) vw[id] = 1;
+                        }
+                        sd::parallel_for_rows(hh, nthr, [&](int _r0, int _r1) {
+                            for (int y = _r0; y < _r1; ++y) {
+                                const int32_t* lr = lbl_h + (size_t)y * hw;
+                                const uint8_t* ch = char_h + (size_t)y * hw;
+                                const uint8_t* st = stand_h + (size_t)y * hw;
+                                uint8_t* cr = core_h + (size_t)y * hw;
+                                for (int x = 0; x < hw; x++) {
+                                    int wid = lr[x];
+                                    uint8_t word_coh = (wid && vw[wid]) ? 1 : 0;
+                                    cr[x] = ((ch[x] && vw[wid]) || st[x] || word_coh) ? 1 : 0;
+                                }
+                            }
+                        });
+                    }
+                    free(aw); free(wc); free(vw);
             } else {
                 memcpy(core_h, stand_h, nh);
             }
@@ -592,7 +627,9 @@ extern "C" SD_API int sd_build_rlsa_mask(const uint8_t* img_u8, uint8_t* tm_half
                         const uint8_t* ht = ht_h + (size_t)y * hw;
                         uint8_t* om = out_tm + (size_t)y * hw;
                         for (int x = 0; x < hw; x++) {
-                            if (ht[x]) om[x] = 0;
+                            const uint8_t* ch_out = char_h + (size_t)y * hw;
+                            const uint8_t* st_out = stand_h + (size_t)y * hw;
+                            if (ht[x] && !ch_out[x] && !st_out[x]) om[x] = 0;
                         }
                     }
                 });
@@ -1203,3 +1240,6 @@ extern "C" SD_API int sd_pack_1bit_if_binary(
     }
     return 1;
 }
+
+
+

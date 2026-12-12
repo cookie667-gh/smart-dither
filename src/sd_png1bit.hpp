@@ -163,28 +163,4 @@ inline bool write_png_1bit(
     return !f.fail();
 }
 
-/* Raw-PBM (P4) vorerst auskommentiert (kaum praktischer Nutzen, wird spaeter entfernt)
-// Schreibt Raw-PBM (P4: 1 = Schwarz, 0 = Weiss -> Invertierung noetig)
-inline bool write_pbm_1bit(
-    const std::filesystem::path& out_path,
-    const uint8_t* packed_1bit,
-    int width, int height
-) {
-    std::ofstream f(out_path, std::ios::binary);
-    if (!f) return false;
-    std::string hdr = "P4\n" + std::to_string(width) + " " + std::to_string(height) + "\n";
-    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
-    const int row_bytes = (width + 7) >> 3;
-    std::vector<uint8_t> inv(static_cast<size_t>(row_bytes));
-    const uint8_t tail_mask = (width & 7) ? static_cast<uint8_t>(0xFFu << (8 - (width & 7))) : 0xFFu;
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* sr = packed_1bit + static_cast<size_t>(y) * row_bytes;
-        for (int i = 0; i < row_bytes; ++i) inv[i] = static_cast<uint8_t>(~sr[i]);
-        inv[row_bytes - 1] &= tail_mask;
-        f.write(reinterpret_cast<const char*>(inv.data()), static_cast<std::streamsize>(row_bytes));
-    }
-    return f.good();
-}
-*/
-
 } // namespace sd

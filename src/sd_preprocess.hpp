@@ -3,6 +3,7 @@
 #include "sd_parallel.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -478,5 +479,160 @@ static inline bool clean_borders_gray(
     }
     return true;
 }
+
+
+// ============================================================================
+// 3. CLEAN SHADOWS (Opt-in: langwelliger Schatten-Flatfield mit Detail-Guard)
+// ============================================================================
+static inline void sliding_min_1d_u8(
+    const uint8_t* src, uint8_t* dst, int len, int stride, int rad, std::vector<int>& dq
+) {
+    if (len <= 0) return;
+    dq.resize(static_cast<size_t>(len));
+    int head = 0, tail = 0;
+    const int prime_end = std::min(len, rad);
+    for (int j = 0; j < prime_end; ++j) {
+        uint8_t v = src[static_cast<size_t>(j) * stride];
+        while (tail > head && src[static_cast<size_t>(dq[tail - 1]) * stride] >= v) --tail;
+        dq[tail++] = j;
+    }
+    for (int i = 0; i < len; ++i) {
+        int r_idx = i + rad;
+        if (r_idx < len) {
+            uint8_t v = src[static_cast<size_t>(r_idx) * stride];
+            while (tail > head && src[static_cast<size_t>(dq[tail - 1]) * stride] >= v) --tail;
+            dq[tail++] = r_idx;
+        }
+        int l_bound = i - rad;
+        while (head < tail && dq[head] < l_bound) ++head;
+        dst[static_cast<size_t>(i) * stride] = src[static_cast<size_t>(dq[head]) * stride];
+    }
+}
+
+// [BROKEN] clean_shadows_gray liefert auf Testseite Scan.png aktuell 0 Diff (nicht verwenden / in Arbeit).
+static inline bool clean_shadows_gray(
+    std::vector<uint8_t>& gray, int w, int h, float dpi_x, float dpi_y, int max_bands = 1
+) {
+    if (w < 16 || h < 16 || gray.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) {
+        return false;
+    }
+    const float dx = (dpi_x > 1.0f) ? dpi_x : 300.0f;
+    const float dy = (dpi_y > 1.0f) ? dpi_y : dx;
+    const int s = 8;
+    const int dw = std::max(1, w / s);
+    const int dh = std::max(1, h / s);
+
+    std::vector<uint8_t> blk_max(static_cast<size_t>(dw) * dh);
+    for (int y = 0; y < dh; ++y) {
+        for (int x = 0; x < dw; ++x) {
+            uint8_t mx = 0;
+            for (int cy = 0; cy < s; ++cy) {
+                const uint8_t* row = gray.data() + static_cast<size_t>(y * s + cy) * w + (x * s);
+                for (int cx = 0; cx < s; ++cx) {
+                    if (row[cx] > mx) mx = row[cx];
+                }
+            }
+            blk_max[static_cast<size_t>(y) * dw + x] = mx;
+        }
+    }
+
+    const int rad_x = std::max(2, static_cast<int>(std::lround(15.0f * ((dx / s) / 25.4f))));
+    const int rad_y = std::max(2, static_cast<int>(std::lround(15.0f * ((dy / s) / 25.4f))));
+
+    std::vector<uint8_t> dil_h(static_cast<size_t>(dw) * dh);
+    std::vector<uint8_t> dil_2d(static_cast<size_t>(dw) * dh);
+    std::vector<uint8_t> clo_h(static_cast<size_t>(dw) * dh);
+    std::vector<uint8_t> bg_low(static_cast<size_t>(dw) * dh);
+    std::vector<int> dq;
+
+    for (int y = 0; y < dh; ++y) {
+        sliding_max_1d_u8(blk_max.data() + static_cast<size_t>(y) * dw,
+                          dil_h.data() + static_cast<size_t>(y) * dw, dw, 1, rad_x, dq);
+    }
+    for (int x = 0; x < dw; ++x) {
+        sliding_max_1d_u8(dil_h.data() + x, dil_2d.data() + x, dh, dw, rad_y, dq);
+    }
+    for (int y = 0; y < dh; ++y) {
+        sliding_min_1d_u8(dil_2d.data() + static_cast<size_t>(y) * dw,
+                          clo_h.data() + static_cast<size_t>(y) * dw, dw, 1, rad_x, dq);
+    }
+    for (int x = 0; x < dw; ++x) {
+        sliding_min_1d_u8(clo_h.data() + x, bg_low.data() + x, dh, dw, rad_y, dq);
+    }
+
+    std::vector<float> bg_smooth(static_cast<size_t>(dw) * dh);
+    for (int y = 0; y < dh; ++y) {
+        int ym = std::max(0, y - 1), yp = std::min(dh - 1, y + 1);
+        for (int x = 0; x < dw; ++x) {
+            int xm = std::max(0, x - 1), xp = std::min(dw - 1, x + 1);
+            float sum = 4.0f * bg_low[static_cast<size_t>(y) * dw + x]
+                      + 2.0f * (bg_low[static_cast<size_t>(y) * dw + xm] + bg_low[static_cast<size_t>(y) * dw + xp]
+                              + bg_low[static_cast<size_t>(ym) * dw + x] + bg_low[static_cast<size_t>(yp) * dw + x])
+                      + 1.0f * (bg_low[static_cast<size_t>(ym) * dw + xm] + bg_low[static_cast<size_t>(ym) * dw + xp]
+                              + bg_low[static_cast<size_t>(yp) * dw + xm] + bg_low[static_cast<size_t>(yp) * dw + xp]);
+            bg_smooth[static_cast<size_t>(y) * dw + x] = sum / 16.0f;
+        }
+    }
+
+    int nbands = (max_bands < 1) ? 1 : max_bands;
+    sd::parallel_for_rows(h, nbands, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(s) - 0.5f;
+            int gy0 = std::max(0, std::min(dh - 1, static_cast<int>(std::floor(fy))));
+            int gy1 = std::min(dh - 1, gy0 + 1);
+            float wy = clipf(fy - static_cast<float>(gy0), 0.0f, 1.0f);
+
+            int ym = std::max(0, y - 2);
+            int yp = std::min(h - 1, y + 2);
+            uint8_t* row = gray.data() + static_cast<size_t>(y) * w;
+
+            for (int x = 0; x < w; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(s) - 0.5f;
+                int gx0 = std::max(0, std::min(dw - 1, static_cast<int>(std::floor(fx))));
+                int gx1 = std::min(dw - 1, gx0 + 1);
+                float wx = clipf(fx - static_cast<float>(gx0), 0.0f, 1.0f);
+
+                float b00 = bg_smooth[static_cast<size_t>(gy0) * dw + gx0];
+                float b10 = bg_smooth[static_cast<size_t>(gy0) * dw + gx1];
+                float b01 = bg_smooth[static_cast<size_t>(gy1) * dw + gx0];
+                float b11 = bg_smooth[static_cast<size_t>(gy1) * dw + gx1];
+                float bg = ((1.0f - wy) * ((1.0f - wx) * b00 + wx * b10))
+                         + (wy * ((1.0f - wx) * b01 + wx * b11));
+
+                if (bg < 190.0f) bg = 190.0f;
+                if (bg >= 255.0f) continue;
+
+                int xm = std::max(0, x - 2);
+                int xp = std::min(w - 1, x + 2);
+                uint8_t lmin = 255, lmax = 0;
+                for (int yy = ym; yy <= yp; ++yy) {
+                    const uint8_t* r2 = gray.data() + static_cast<size_t>(yy) * w;
+                    for (int xx = xm; xx <= xp; ++xx) {
+                        uint8_t pv = r2[xx];
+                        if (pv < lmin) lmin = pv;
+                        if (pv > lmax) lmax = pv;
+                    }
+                }
+                int loc_span = static_cast<int>(lmax) - static_cast<int>(lmin);
+
+                float guard = 1.0f;
+                if (loc_span >= 44) {
+                    guard = 0.0f;
+                } else if (loc_span > 18) {
+                    guard = 1.0f - static_cast<float>(loc_span - 18) / 26.0f;
+                }
+
+                float v = static_cast<float>(row[x]);
+                float lifted = v * (255.0f / bg);
+                float out_v = v + guard * (lifted - v);
+                row[x] = static_cast<uint8_t>(clipf(static_cast<float>(std::lround(out_v)), 0.0f, 255.0f));
+    
+        }
+        }
+});
+    return true;
+}
+
+
 
 } // namespace sd

@@ -157,6 +157,7 @@ struct Options {
     bool fit_a4_explicit = false;
     bool deskew = false;
     bool clean_borders = false;
+    bool clean_shadows = false;
     bool fast_jb2 = false;
     bool lossy_safe = false;
     bool parallel = true;
@@ -230,6 +231,9 @@ static PageResult dither_gray_page(
     }
     if (opt.clean_borders) {
         sd::clean_borders_gray(gray, w, h, dx, dy, max_bands);
+    }
+    if (opt.clean_shadows) {
+        sd::clean_shadows_gray(gray, w, h, dx, dy, max_bands);
     }
     auto t_pre1 = Clock::now();
 
@@ -365,6 +369,7 @@ static void print_help() {
         "  -o, --output <path>  Explicit output file path\n"
         "  --deskew             Straighten pages (+-5 deg, projection variance + confidence check)\n"
         "  --clean-borders      Clean borders, hole punches and staples (whiteout outside content box)\n"
+        "  --clean-shadows      Lift flat background shadows while guarding local detail contrast\n"
         "  --hq                 High-quality 2-pass Constrained DBS refinement\n"
         "  --fs                 Classic Floyd-Steinberg dithering\n"
         "  --burkes             Burkes error diffusion\n"
@@ -405,6 +410,7 @@ int main(int argc, char** argv) {
         else if (a == "--bayer4") { opt.mode = SD_METHOD_BAYER4; opt.method_name = "bayer4"; opt.hq_dbs = false; }
         else if (a == "--deskew") opt.deskew = true;
         else if (a == "--clean-borders") opt.clean_borders = true;
+        else if (a == "--clean-shadows") opt.clean_shadows = true;
         else if (a == "--fit-a4") { opt.fit_a4 = true; opt.fit_a4_explicit = true; }
         else if (a == "--no-fit") { opt.fit_a4 = false; opt.fit_a4_explicit = true; }
         else if (a == "--fast") opt.fast_jb2 = true;
@@ -443,7 +449,7 @@ int main(int argc, char** argv) {
         std::string ext = to_lower(fs::path(last).extension().string());
         std::error_code ec;
         if (last.find('*') == std::string::npos && !fs::is_directory(last, ec) &&
-            (ext == ".pdf" || ext == ".jb2" || ext == ".jbig2" || (!fs::exists(last, ec) && (ext == ".png" || ext == ".pbm")))) {
+            (ext == ".pdf" || ext == ".jb2" || ext == ".jbig2" || (!fs::exists(last, ec) && ext == ".png"))) {
             output_arg = fs::path(last);
             input_specs.pop_back();
         }
@@ -599,14 +605,6 @@ int main(int argc, char** argv) {
             if (!sd::write_png_1bit(target, r.packed.data(), r.width, r.height, r.dpi_x, r.dpi_y)) {
                 std::cerr << "PNG-Speicherfehler: " << target.string() << "\n"; return 1;
             }
-        /* Raw-PBM (P4) vorerst auskommentiert (kaum praktischer Nutzen, wird spaeter entfernt):
-        } else if (ext == ".pbm") {
-            if (!sd::write_pbm_1bit(target, r.packed.data(), r.width, r.height)) {
-                std::cerr << "PBM-Speicherfehler: " << target.string() << "\n"; return 1;
-            }
-        */
-        } else if (ext == ".pbm") {
-            std::cerr << "PBM-Ausgabe ist vorerst deaktiviert (bitte .png, .jb2 oder .pdf verwenden).\n"; return 1;
         } else if (ext == ".jb2" || ext == ".jbig2" || ext == ".pdf") {
             if (!jb2.load(exe_dir)) { std::cerr << "Fehler: jbig2_wic.dll / libjbig2.so nicht gefunden.\n"; return 1; }
             uint8_t* out_buf = nullptr;
@@ -661,3 +659,5 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+
+
