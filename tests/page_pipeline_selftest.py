@@ -239,6 +239,118 @@ def test_paper_cleanup(run, directory):
     assert not np.any(before & ~after), "Cleanup added black pixels"
 
 
+def test_folder_rerun(run, directory, source):
+    folder = directory / "rerun"
+    folder.mkdir()
+    scan = folder / "scan.png"
+    Image.fromarray(source).save(scan, dpi=(300, 300))
+    # A legitimate 1-bit input may have the same suffix as an automatic export.
+    binary = folder / "scan_sa.png"
+    Image.fromarray(source < 96).save(binary, dpi=(300, 300))
+
+    run(folder)
+    first = scan.with_stem("scan_sa_01")
+    binary_out = binary.with_stem("scan_sa_sa")
+    assert first.is_file()
+    with Image.open(binary) as original, Image.open(binary_out) as output:
+        assert np.array_equal(np.array(original), np.array(output))
+    snapshot = {p.name: p.read_bytes() for p in folder.iterdir()}
+    run(folder)
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == snapshot
+
+    # An explicit export keeps both source pages and excludes the derived PNGs.
+    collection = directory / "collection.png"
+    run(folder, "-o", collection)
+    assert sorted(p.name for p in directory.glob("collection_p*.png")) == [
+        "collection_p001.png", "collection_p002.png",
+    ]
+
+    # Changed settings produce a fresh result, and the next identical run reuses it.
+    run(folder, "--hq")
+    updated = {p.name: p.read_bytes() for p in folder.iterdir()}
+    assert len(updated) == len(snapshot) + 2
+    run(folder, "--hq")
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == updated
+    Image.fromarray(source[:120]).save(scan, dpi=(300, 300))
+    run(folder, "--hq")
+    assert len(list(folder.iterdir())) == len(updated) + 1
+
+    # The folder filter is bypassed for an explicitly selected derived image.
+    explicit = directory / "reexport.png"
+    run(first, "-o", explicit)
+    with Image.open(first) as original, Image.open(explicit) as output:
+        assert np.array_equal(np.array(original), np.array(output))
+
+
+def test_folder_resume(run, directory):
+    folder = directory / "resume"
+    folder.mkdir()
+    tiff = folder / "pages.tif"
+    pages = [Image.new("L", (81, 51), v) for v in (127, 141, 168)]
+    pages[0].save(tiff, save_all=True, append_images=pages[1:], compression="tiff_lzw")
+    run(folder)
+    outputs = sorted(folder.glob("*.png"))
+    assert [p.name for p in outputs] == ["pages_p001_sa.png", "pages_p002_sa.png", "pages_p003_sa.png"]
+    snapshot = {p.name: p.read_bytes() for p in outputs}
+    outputs[1].unlink()
+    run(folder)
+    assert {p.name: p.read_bytes() for p in folder.glob("*.png")} == snapshot
+    run(folder)
+    assert {p.name: p.read_bytes() for p in folder.glob("*.png")} == snapshot
+
+
+def test_legacy_folder_output(run, directory, source):
+    folder = directory / "legacy"
+    folder.mkdir()
+    scan = folder / "legacy.png"
+    Image.fromarray(source).save(scan, dpi=(300, 300))
+    run(scan)
+    old = folder / "legacy_sa.png"
+    data = old.read_bytes()
+    offset = 8
+    while offset < len(data):
+        end = offset + 12 + int.from_bytes(data[offset:offset + 4], "big")
+        if data[offset + 4:offset + 8] == b"tEXt":
+            data = data[:offset] + data[end:]
+            old.write_bytes(data)
+            break
+        offset = end
+    run(folder)
+    assert sorted(p.name for p in folder.glob("*.png")) == [
+        "legacy.png", "legacy_sa.png", "legacy_sa_01.png",
+    ]
+    run(folder)
+    assert len(list(folder.glob("*.png"))) == 3
+
+
+def test_missing_inputs(executable, directory):
+    scan = directory / "present.png"
+    Image.new("L", (40, 40), 128).save(scan)
+    for i, missing in enumerate(("missing.png", "missing?.png", "missing-folder/*.png")):
+        target = directory / f"should-not-exist-{i}.png"
+        result = subprocess.run([executable, scan, directory / missing, "-o", target],
+                                capture_output=True)
+        assert result.returncode != 0
+        assert missing.encode() in result.stderr.replace(b"\\", b"/")
+        assert not list(directory.glob(f"{target.stem}*.png"))
+
+
+def test_a4_density(run, directory):
+    bmp = directory / "a4-density.bmp"
+    image = Image.new("L", (90, 120), 255)
+    for mode, dpi, options, size, expected in (
+        ("anisotropic", (96, 300), (), (794, 3508), (96, 300)),
+        ("placeholder", (96, 96), (), (2480, 3508), (300, 300)),
+        ("override", (96, 96), ("--dpi", "96"), (794, 1123), (96, 96)),
+    ):
+        image.save(bmp, dpi=dpi)
+        target = directory / f"a4-{mode}.png"
+        run(bmp, "-o", target, "--fit-a4", *options)
+        with Image.open(target) as output:
+            assert output.size == size, (mode, output.size)
+            assert np.allclose(output.info["dpi"], expected, atol=0.1)
+
+
 def main():
     executable = Path(sys.argv[1]).resolve()
     library = ctypes.CDLL(str(Path(sys.argv[2]).resolve()))
@@ -258,7 +370,12 @@ def main():
         test_density(run, directory)
         test_document_order(run, directory)
         test_paper_cleanup(run, directory)
-    print("Page rendering, tone percentiles, orientation, DPI, TIFF order and paper cleanup regressions passed")
+        test_folder_rerun(run, directory, source)
+        test_folder_resume(run, directory)
+        test_legacy_folder_output(run, directory, source)
+        test_missing_inputs(executable, directory)
+        test_a4_density(run, directory)
+    print("Page rendering, tone percentiles, metadata, input validation and folder regressions passed")
 
 
 if __name__ == "__main__":

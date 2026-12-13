@@ -5,6 +5,9 @@
 - Apply TIFF and JPEG orientation, including matching DPI axes, and preserve the page order when exporting multiple TIFF inputs to PNG.
 - Read TIFF FillOrder 2 and reject incomplete TIFF strips instead of padding damaged pages.
 - Import physical resolution from JPEG EXIF and BMP headers, with PNG EXIF as a fallback for pHYs.
+- Prevent folder reruns from reprocessing generated PNGs and reuse completed pages from unchanged sources.
+- Fail batches with missing input files or unmatched wildcard patterns before writing any pages.
+- Apply the A4 fallback for placeholder DPI only when both axes indicate the same placeholder.
 
 ### Changed
 - Decode TIFF pages as needed to limit the number of grayscale pages in memory.

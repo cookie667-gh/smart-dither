@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -23,8 +25,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <new>
 #include <regex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -105,47 +109,165 @@ static fs::path next_available_path(const fs::path& p) {
     return p;
 }
 
-static std::vector<fs::path> expand_inputs(const std::vector<std::string>& raw_args) {
-    std::vector<fs::path> out;
+struct CompletedPages {
+    int total = 0;
+    std::set<int> written;
+
+    bool contains(int page, int count) const {
+        return total == count && written.contains(page);
+    }
+    bool complete() const {
+        return total > 0 && written.size() == static_cast<size_t>(total);
+    }
+};
+
+struct InputFile {
+    fs::path path;
+    std::string png_key{};
+    CompletedPages completed{};
+};
+
+// Identify a source revision without decoding it. The file name distinguishes
+// scans in the same folder that share a stem but have different extensions.
+static std::string png_source_key(const fs::path& path, const std::string& settings) {
     std::error_code ec;
-    for (const auto& arg : raw_args) {
-        if (arg.find('*') != std::string::npos || arg.find('?') != std::string::npos) {
-            fs::path p(arg);
-            fs::path dir = p.has_parent_path() ? p.parent_path() : fs::current_path(ec);
-            std::string pat = p.filename().string();
-            std::string rx_str = "^";
-            for (char c : pat) {
-                if (c == '*') rx_str += ".*";
-                else if (c == '?') rx_str += ".";
-                else if (std::strchr(".^$+()[]{}|\\", c)) { rx_str += '\\'; rx_str += c; }
-                else rx_str += c;
-            }
-            rx_str += "$";
-            std::regex rx(rx_str, std::regex::icase);
-            std::vector<fs::path> matches;
-            if (fs::is_directory(dir, ec)) {
-                for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-                    if (entry.is_regular_file(ec) && std::regex_match(entry.path().filename().string(), rx))
-                        matches.push_back(entry.path());
-                }
-            }
-            std::sort(matches.begin(), matches.end(), natural_less);
-            out.insert(out.end(), matches.begin(), matches.end());
-        } else if (fs::is_directory(arg, ec)) {
-            std::vector<fs::path> matches;
-            for (const auto& entry : fs::directory_iterator(arg, fs::directory_options::skip_permission_denied, ec)) {
-                if (entry.is_regular_file(ec) && is_supported_image_ext(entry.path()))
-                    matches.push_back(entry.path());
-            }
-            std::sort(matches.begin(), matches.end(), natural_less);
-            out.insert(out.end(), matches.begin(), matches.end());
-        } else if (fs::is_regular_file(arg, ec)) {
-            out.emplace_back(arg);
+    const auto size = fs::file_size(path, ec);
+    if (ec) return {};
+    const auto modified = fs::last_write_time(path, ec);
+    if (ec) return {};
+    std::string key = settings + ':' + std::to_string(size) + ':' +
+                       std::to_string(modified.time_since_epoch().count()) + ':';
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto byte : path.filename().u8string()) {
+        key.push_back(hex[byte >> 4]);
+        key.push_back(hex[byte & 0x0F]);
+    }
+    return key;
+}
+
+static void record_completed_page(std::map<std::string, CompletedPages>& sources, const std::string& tag) {
+    const auto split = tag.rfind(':');
+    if (split == std::string::npos) return; // Export with an explicit destination.
+    const auto slash = tag.find('/', split + 1);
+    if (slash == std::string::npos) return;
+    int page = 0, total = 0;
+    const auto* begin = tag.data();
+    const auto* end = begin + tag.size();
+    const auto first = std::from_chars(begin + split + 1, begin + slash, page);
+    const auto second = std::from_chars(begin + slash + 1, end, total);
+    if (first.ec != std::errc{} || first.ptr != begin + slash ||
+        second.ec != std::errc{} || second.ptr != end ||
+        page < 1 || page > total) return;
+    auto& completed = sources[tag.substr(0, split)];
+    if (completed.total == 0) completed.total = total;
+    if (completed.total == total) completed.written.insert(page);
+}
+
+static bool has_legacy_source(const fs::path& path, const std::set<std::string>& stems,
+                              const std::set<std::string>& tiff_stems) {
+    static const std::regex output_name(R"(^(.+)_(sa|dither)(_[0-9]{2,4})?$)", std::regex::icase);
+    static const std::regex page_name(R"(^(.+)_p[0-9]{3,}$)", std::regex::icase);
+    const std::string name = to_lower(path.stem().string());
+    std::smatch match;
+    if (!std::regex_match(name, match, output_name)) return false;
+    const std::string base = match[1];
+    if (stems.contains(base)) return true;
+    return std::regex_match(base, match, page_name) && tiff_stems.contains(match[1]);
+}
+
+static void select_directory_inputs(const std::vector<fs::path>& files, const std::string& settings,
+                                    std::vector<InputFile>& out, size_t& skipped) {
+    std::set<std::string> stems, tiff_stems;
+    for (const auto& file : files) {
+        const auto stem = to_lower(file.stem().string());
+        stems.insert(stem);
+        const auto ext = to_lower(file.extension().string());
+        if (ext == ".tif" || ext == ".tiff") tiff_stems.insert(stem);
+    }
+
+    std::map<std::string, CompletedPages> completed;
+    std::vector<fs::path> sources;
+    for (const auto& file : files) {
+        const auto info = to_lower(file.extension().string()) == ".png"
+            ? sd::inspect_png_output(file) : sd::PngOutputInfo{};
+        if (info.tag) {
+            if (!settings.empty()) record_completed_page(completed, *info.tag);
+            ++skipped;
+        } else if (info.legacy && has_legacy_source(file, stems, tiff_stems)) {
+            ++skipped;
         } else {
-            std::cerr << "Hinweis: Eingabe nicht gefunden oder kein regulaeres Bild: " << arg << "\n";
+            sources.push_back(file);
         }
     }
-    return out;
+
+    for (const auto& source : sources) {
+        auto key = settings.empty() ? std::string{} : png_source_key(source, settings);
+        const auto match = completed.find(key);
+        if (match != completed.end() && match->second.complete()) {
+            ++skipped;
+            continue;
+        }
+        InputFile input{source, std::move(key)};
+        if (match != completed.end()) input.completed = match->second;
+        out.push_back(std::move(input));
+    }
+}
+
+static bool expand_inputs(const std::vector<std::string>& raw_args, const std::string& settings,
+                          std::vector<InputFile>& out, size_t& skipped) {
+    bool all_found = true;
+    for (const auto& arg : raw_args) {
+        const fs::path path(arg);
+        std::error_code ec;
+        const bool wildcard = arg.find_first_of("*?") != std::string::npos;
+        const bool directory = !wildcard && fs::is_directory(path, ec);
+        if (!wildcard && !directory) {
+            if (fs::is_regular_file(path, ec)) {
+                out.push_back({path, settings.empty() ? std::string{} : png_source_key(path, settings)});
+            } else {
+                std::cerr << "Fehler: Eingabe nicht gefunden oder keine regulaere Datei: " << arg << "\n";
+                all_found = false;
+            }
+            continue;
+        }
+
+        fs::path dir = path;
+        std::regex pattern;
+        if (wildcard) {
+            dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
+            std::string expression = "^";
+            for (char c : path.filename().string()) {
+                if (c == '*') expression += ".*";
+                else if (c == '?') expression += ".";
+                else {
+                    if (std::strchr(".^$+()[]{}|\\", c)) expression += '\\';
+                    expression += c;
+                }
+            }
+            expression += "$";
+            pattern = std::regex(expression, std::regex::icase);
+        }
+        std::vector<fs::path> matches;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& file = it->path();
+            const bool match = wildcard ? std::regex_match(file.filename().string(), pattern)
+                                        : is_supported_image_ext(file);
+            if (match && it->is_regular_file(ec)) matches.push_back(file);
+        }
+        if (ec || (wildcard && matches.empty())) {
+            std::cerr << "Fehler: Eingabe kann nicht gelesen werden oder hat keine Treffer: " << arg << "\n";
+            all_found = false;
+            continue;
+        }
+        std::sort(matches.begin(), matches.end(), natural_less);
+        if (directory) {
+            select_directory_inputs(matches, settings, out, skipped);
+        } else {
+            for (const auto& file : matches)
+                out.push_back({file, settings.empty() ? std::string{} : png_source_key(file, settings)});
+        }
+    }
+    return all_found;
 }
 
 struct Options {
@@ -169,8 +291,21 @@ struct Options {
     std::vector<std::string> positional;
 };
 
+static std::string png_processing_settings(const Options& opt) {
+    const uint32_t values[] = {
+        static_cast<uint32_t>(opt.mode), std::bit_cast<uint32_t>(opt.gamma),
+        std::bit_cast<uint32_t>(opt.sharpen), std::bit_cast<uint32_t>(opt.dpi_override),
+        opt.no_stretch, opt.upscale_2x, opt.hq_dbs, opt.fit_a4, opt.deskew, opt.clean_paper
+    };
+    // Version the rendering key so past output can be distinguished if the
+    // renderer changes in a way that affects PNG pixels.
+    std::string settings = "1";
+    for (const auto value : values) settings += ':' + std::to_string(value);
+    return settings;
+}
+
 struct PageTask {
-    fs::path source_path;
+    const InputFile* source;
     int page_index = 0;
     int total_in_file = 1;
 };
@@ -225,7 +360,10 @@ static PageResult dither_gray_page(
     float dy = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dy > 0.0f ? raw_dy : dx);
     bool paper_at_scale = opt.clean_paper && !opt.upscale_2x &&
                           std::fabs(dx - 300.0f) <= 2.0f && std::fabs(dy - 300.0f) <= 2.0f;
-    if (opt.dpi_override <= 0.0f && opt.fit_a4 && (std::fabs(dx - 72.0f) < 1.0f || std::fabs(dx - 96.0f) < 1.0f)) {
+    const auto near_default_dpi = [&](float standard) {
+        return std::fabs(dx - standard) < 1.0f && std::fabs(dy - standard) < 1.0f;
+    };
+    if (opt.dpi_override <= 0.0f && opt.fit_a4 && (near_default_dpi(72.0f) || near_default_dpi(96.0f))) {
         dx = dy = 300.0f;
     }
 
@@ -449,7 +587,7 @@ int main(int argc, char** argv) {
         std::string last = input_specs.back();
         std::string ext = to_lower(fs::path(last).extension().string());
         std::error_code ec;
-        if (last.find('*') == std::string::npos && !fs::is_directory(last, ec) &&
+        if (last.find_first_of("*?") == std::string::npos && !fs::is_directory(last, ec) &&
             (ext == ".pdf" || ext == ".jb2" || ext == ".jbig2" || (!fs::exists(last, ec) && ext == ".png"))) {
             output_arg = fs::path(last);
             input_specs.pop_back();
@@ -461,8 +599,18 @@ int main(int argc, char** argv) {
         opt.fit_a4 = true;
     }
 
-    auto files = expand_inputs(input_specs);
-    if (files.empty()) { std::cerr << "Keine Eingabedateien gefunden.\n"; return 1; }
+    std::vector<InputFile> files;
+    size_t skipped = 0;
+    const std::string settings = output_arg.empty() ? png_processing_settings(opt) : std::string{};
+    if (!expand_inputs(input_specs, settings, files, skipped)) return 1;
+    if (files.empty()) {
+        if (skipped > 0) {
+            std::cout << "Keine neuen Eingabeseiten im Ordner gefunden.\n";
+            return 0;
+        }
+        std::cerr << "Keine Eingabedateien gefunden.\n";
+        return 1;
+    }
 
     auto t_all0 = Clock::now();
     std::vector<PageTask> tasks;
@@ -489,7 +637,7 @@ int main(int argc, char** argv) {
         for (size_t i = first; i < results.size(); ++i) {
             if (results[i].ok) continue;
             const auto& task = tasks[i];
-            std::cerr << "Fehler (" << task.source_path.string();
+            std::cerr << "Fehler (" << task.source->path.string();
             if (task.total_in_file > 1) std::cerr << ", Seite " << task.page_index + 1;
             std::cerr << "): " << results[i].err << "\n";
             return false;
@@ -499,15 +647,16 @@ int main(int argc, char** argv) {
 
     auto process_images = [&](size_t first, size_t last) {
         if (first == last) return true;
-        for (size_t i = first; i < last; ++i) tasks.push_back({files[i]});
+        for (size_t i = first; i < last; ++i) tasks.push_back({&files[i]});
         return process_pages(last - first, cpus, [&](size_t i, int threads) {
-            return process_image(files[first + i], opt, threads);
+            return process_image(files[first + i].path, opt, threads);
         });
     };
 
     size_t first_image = 0;
     for (size_t i = 0; i < files.size(); ++i) {
-        const auto& path = files[i];
+        const auto& input = files[i];
+        const auto& path = input.path;
         if (!is_tiff_input(path)) continue;
         if (!process_images(first_image, i)) return 1;
         first_image = i + 1;
@@ -519,15 +668,21 @@ int main(int argc, char** argv) {
             std::cerr << "Fehler (" << path.string() << "): " << err << "\n";
             return 1;
         }
-        for (size_t page = 0; page < offsets.size(); ++page)
-            tasks.push_back({path, static_cast<int>(page), static_cast<int>(offsets.size())});
+        const int page_count = static_cast<int>(offsets.size());
+        std::vector<size_t> pending;
+        for (int page = 0; page < page_count; ++page) {
+            if (input.completed.contains(page + 1, page_count)) continue;
+            pending.push_back(static_cast<size_t>(page));
+            tasks.push_back({&input, page, page_count});
+        }
+        if (pending.empty()) continue;
 
         // Share the compressed input. Keep at most two decoded gray pages
         // and their processing buffers in flight, even for long documents.
-        if (!process_pages(offsets.size(), std::min(cpus, 2), [&](size_t page, int threads) {
+        if (!process_pages(pending.size(), std::min(cpus, 2), [&](size_t page, int threads) {
             sd::DecodedPage decoded;
             PageResult result;
-            if (!sd::decode_tiff_page(bytes, offsets[page], decoded, result.err)) return result;
+            if (!sd::decode_tiff_page(bytes, offsets[pending[page]], decoded, result.err)) return result;
             return dither_gray_page(std::move(decoded.gray), decoded.width, decoded.height,
                                     decoded.dpi_x, decoded.dpi_y, opt, threads);
         })) return 1;
@@ -624,15 +779,21 @@ int main(int argc, char** argv) {
                 target = output_arg.parent_path() / (output_arg.stem().string() + page_sfx + ext_out);
             }
         } else {
-            target = tasks[i].source_path.parent_path() /
-                (tasks[i].source_path.stem().string() + page_sfx + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png");
+            target = tasks[i].source->path.parent_path() /
+                (tasks[i].source->path.stem().string() + page_sfx + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png");
         }
         target = next_available_path(fs::absolute(target));
         std::string ext = to_lower(target.extension().string());
 
         auto t_sv0 = Clock::now();
         if (ext == ".png") {
-            if (!sd::write_png_1bit(target, r.packed.data(), r.width, r.height, r.dpi_x, r.dpi_y)) {
+            std::string tag;
+            const auto& task = tasks[i];
+            if (!task.source->png_key.empty()) {
+                tag = task.source->png_key + ':' + std::to_string(task.page_index + 1) + '/' +
+                      std::to_string(task.total_in_file);
+            }
+            if (!sd::write_png_1bit(target, r.packed.data(), r.width, r.height, r.dpi_x, r.dpi_y, tag)) {
                 std::cerr << "PNG-Speicherfehler: " << target.string() << "\n"; return 1;
             }
         } else if (ext == ".jb2" || ext == ".jbig2" || ext == ".pdf") {

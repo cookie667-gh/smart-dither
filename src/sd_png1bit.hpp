@@ -6,6 +6,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "sd_image_io.hpp"
@@ -52,12 +55,85 @@ inline void append_png_chunk(std::vector<uint8_t>& out, const char type[4], cons
     append_be32(out, crc);
 }
 
+inline constexpr std::string_view png_output_keyword = "smart-dither";
+
+struct PngOutputInfo {
+    std::optional<std::string> tag;
+    bool legacy = false;
+};
+
+// Only read the leading metadata and the end marker. The folder scan can
+// recognize completed exports without decoding the image.
+inline PngOutputInfo inspect_png_output(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size < std::streamoff{57}) return {};
+
+    constexpr unsigned char signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+    constexpr unsigned char end_marker[] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    unsigned char header[33];
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(header), sizeof(header)) ||
+        std::memcmp(header, signature, sizeof(signature)) != 0 ||
+        header[24] != 1 || header[25] != 0) return {};
+
+    PngOutputInfo info;
+    bool legacy_layout = true, has_image_data = false;
+    std::streamoff position = sizeof(header);
+    while (position <= size - std::streamoff{12}) {
+        unsigned char chunk[8];
+        if (!file.read(reinterpret_cast<char*>(chunk), sizeof(chunk))) return {};
+        const auto length = (uint32_t(chunk[0]) << 24) | (uint32_t(chunk[1]) << 16) |
+                            (uint32_t(chunk[2]) << 8) | uint32_t(chunk[3]);
+        if (length > size - position - std::streamoff{12}) return {};
+        const std::string_view type(reinterpret_cast<const char*>(chunk + 4), 4);
+        const auto next = position + 12 + length;
+        if (type == "IDAT") {
+            has_image_data = length > 0;
+            if (legacy_layout && position == 54 && length >= 2 && next == size - std::streamoff{12}) {
+                unsigned char zlib[2];
+                info.legacy = file.read(reinterpret_cast<char*>(zlib), sizeof(zlib)) &&
+                              zlib[0] == 0x78 && zlib[1] == 0x5E;
+            }
+            break;
+        }
+        if (type == "pHYs" && position == 33 && length == 9) {
+            unsigned char phys[9];
+            legacy_layout = file.read(reinterpret_cast<char*>(phys), sizeof(phys)) && phys[8] == 1;
+        } else {
+            legacy_layout = false;
+        }
+        if (type == "tEXt" && length > png_output_keyword.size() && length <= 4096) {
+            std::string payload(length, '\0');
+            unsigned char crc[4];
+            if (!file.read(payload.data(), length) ||
+                !file.read(reinterpret_cast<char*>(crc), sizeof(crc))) return {};
+            if (payload.starts_with(png_output_keyword) && payload[png_output_keyword.size()] == '\0') {
+                std::vector<uint8_t> checked{'t', 'E', 'X', 't'};
+                checked.insert(checked.end(), payload.begin(), payload.end());
+                const uint32_t expected = (uint32_t(crc[0]) << 24) | (uint32_t(crc[1]) << 16) |
+                                          (uint32_t(crc[2]) << 8) | uint32_t(crc[3]);
+                if (crc32_ieee(checked.data(), checked.size()) == expected)
+                    info.tag = payload.substr(png_output_keyword.size() + 1);
+            }
+        }
+        position = next;
+        file.seekg(position);
+    }
+    if (!has_image_data || (!info.tag && !info.legacy)) return {};
+    unsigned char tail[sizeof(end_marker)];
+    file.seekg(-static_cast<std::streamoff>(sizeof(tail)), std::ios::end);
+    if (!file.read(reinterpret_cast<char*>(tail), sizeof(tail)) ||
+        std::memcmp(tail, end_marker, sizeof(tail)) != 0) return {};
+    return info;
+}
+
 // Schreibt echtes 1-Bit-PNG (bit_depth=1, color_type=0, pHYs-DPI, zlib)
 inline bool write_png_1bit(
     const std::filesystem::path& out_path,
     const uint8_t* packed_1bit,
     int width, int height,
-    float dpi_x, float dpi_y
+    float dpi_x, float dpi_y, std::string_view output_tag
 ) {
     const int row_bytes = (width + 7) >> 3;
     std::vector<uint8_t> raw(static_cast<size_t>(height) * static_cast<size_t>(row_bytes + 1));
@@ -93,6 +169,11 @@ inline bool write_png_1bit(
         1
     };
     append_png_chunk(png, "pHYs", phys, 9);
+    std::string output_text(png_output_keyword);
+    output_text.push_back('\0');
+    output_text.append(output_tag);
+    append_png_chunk(png, "tEXt", reinterpret_cast<const uint8_t*>(output_text.data()),
+                     static_cast<uint32_t>(output_text.size()));
     append_png_chunk(png, "IDAT", zbuf.data(), static_cast<uint32_t>(zbuf.size()));
     append_png_chunk(png, "IEND", nullptr, 0);
 

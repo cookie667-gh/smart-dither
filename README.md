@@ -41,6 +41,14 @@ smart-dither document.tif document.jb2 --lossy-safe
 smart-dither photo_page.png out_hq.png --hq
 ```
 
+### Repeating a folder run
+
+A folder scan skips PNG exports marked by smart-dither. For automatic per-page PNG output it also reuses completed pages when the source file's size and modification time and the rendering settings match. If an earlier run stopped partway through a TIFF, the next run produces the missing pages. A run with an explicit output destination uses the full set of source pages.
+
+Older automatic 1-bit PNG exports with the known PNG layout and a matching source name are also excluded as inputs. Running the folder once creates a new, marked export for reuse. Files passed directly as arguments can always be converted, including existing 1-bit images and smart-dither exports.
+
+When passing several input filenames, use `-o` to identify the destination. A missing input then fails the run before any pages are written.
+
 ### CLI Options
 
 | Option | Description |
