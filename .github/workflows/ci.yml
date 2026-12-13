@@ -148,6 +148,9 @@ jobs:
       - name: Run RLSA Mask Regression Test
         run: python tests/rlsa_mask_selftest.py "${{ matrix.dll }}"
 
+      - name: Run Page Pipeline Regression Tests
+        run: python tests/page_pipeline_selftest.py "${{ matrix.exe }}" "${{ matrix.dll }}"
+
       - name: Package Windows Release Artifact
         if: runner.os == 'Windows'
         shell: pwsh

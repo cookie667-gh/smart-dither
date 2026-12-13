@@ -62,7 +62,10 @@ SD_API int sd_build_rlsa_mask(
     int max_threads
 );
 
-/* All-in-One Dither + Layer-B Text + Optional DBS (--hq) + Optional Edge Cleaning -> 1-bit MSB-first */
+/* Dither + Layer-B Text + Optional DBS (--hq) -> 1-bit MSB-first.
+ * max_bands caps worker threads. It does not change the rendering layout.
+ * clean_edges is reserved for ABI compatibility.
+ */
 SD_API int sd_process_pipeline(
     const uint8_t* img_u8,
     const uint8_t* tm_half,

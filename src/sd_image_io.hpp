@@ -2,10 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace sd {
+
+int read_jpeg_orientation(std::span<const uint8_t> bytes);
 
 bool decode_gray8_from_memory(const uint8_t* data,
                               size_t size,
@@ -29,9 +32,8 @@ bool zlib_compress_buffer(const uint8_t* data,
                           std::vector<uint8_t>& out);
 
 bool zlib_decode_buffer(const uint8_t* data,
-                         size_t size,
-                         int initial_guess,
-                         bool parse_header,
-                         std::vector<uint8_t>& out);
+                        size_t size,
+                        size_t expected,
+                        std::vector<uint8_t>& out);
 
 } // namespace sd

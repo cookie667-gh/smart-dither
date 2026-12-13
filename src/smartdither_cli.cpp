@@ -4,12 +4,14 @@
 #include "sd_preprocess.hpp"
 
 #include "sd_image_io.hpp"
+#include "sd_image_orientation.hpp"
 
 #include "sd_png1bit.hpp"
 #include "sd_jbig2_dyn.hpp"
 #include "sd_tiff.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -173,8 +175,6 @@ struct PageTask {
     fs::path source_path;
     int page_index = 0;
     int total_in_file = 1;
-    sd::DecodedPage decoded;
-    bool predecoded = false;
 };
 
 struct PageResult {
@@ -216,7 +216,7 @@ static bool read_file_bytes(const fs::path& p, std::vector<uint8_t>& out, std::s
 
 static PageResult dither_gray_page(
     std::vector<uint8_t> gray, int w, int h, float raw_dx, float raw_dy,
-    const Options& opt, int max_bands, Clock::time_point t0
+    const Options& opt, int max_bands
 ) {
     PageResult res;
     if (w <= 0 || h <= 0 || gray.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) {
@@ -341,23 +341,19 @@ static PageResult dither_gray_page(
     return res;
 }
 
-static PageResult process_task(PageTask& task, const Options& opt, int max_bands) {
-    auto t0 = Clock::now();
-    if (task.predecoded) {
-        return dither_gray_page(std::move(task.decoded.gray), task.decoded.width, task.decoded.height,
-                                task.decoded.dpi_x, task.decoded.dpi_y, opt, max_bands, t0);
-    }
+static bool is_tiff_input(const fs::path& path) {
+    const std::string ext = to_lower(path.extension().string());
+    if (ext == ".tif" || ext == ".tiff") return true;
+    std::ifstream input(path, std::ios::binary);
+    std::array<uint8_t, 8> header;
+    return input.read(reinterpret_cast<char*>(header.data()), header.size()) &&
+           sd::is_tiff_bytes(header);
+}
+
+static PageResult process_image(const fs::path& path, const Options& opt, int threads) {
     PageResult res;
     std::vector<uint8_t> file_bytes;
-    if (!read_file_bytes(task.source_path, file_bytes, res.err)) return res;
-
-    if (sd::is_tiff_bytes(file_bytes)) {
-        std::vector<sd::DecodedPage> pgs;
-        if (!sd::decode_tiff_pages(file_bytes, pgs, res.err) || pgs.empty()) return res;
-        file_bytes.clear(); file_bytes.shrink_to_fit();
-        return dither_gray_page(std::move(pgs[0].gray), pgs[0].width, pgs[0].height,
-                                pgs[0].dpi_x, pgs[0].dpi_y, opt, max_bands, t0);
-    }
+    if (!read_file_bytes(path, file_bytes, res.err)) return res;
 
     float rx = 0.0f, ry = 0.0f;
     sd::read_image_dpi(file_bytes, rx, ry);
@@ -366,12 +362,13 @@ static PageResult process_task(PageTask& task, const Options& opt, int max_bands
     int w = 0, h = 0;
     std::string decode_err;
     if (!sd::decode_gray8_from_memory(file_bytes.data(), file_bytes.size(), gray, w, h, decode_err)) {
-        res.err = "Bild-Dekodierung fehlgeschlagen (" + task.source_path.string() + "): " + decode_err;
+        res.err = "Bild-Dekodierung fehlgeschlagen (" + path.string() + "): " + decode_err;
         return res;
     }
-    file_bytes.clear(); file_bytes.shrink_to_fit();
+    sd::orient_gray(gray, w, h, rx, ry, sd::read_jpeg_orientation(file_bytes));
+    std::vector<uint8_t>().swap(file_bytes);
 
-    return dither_gray_page(std::move(gray), w, h, rx, ry, opt, max_bands, t0);
+    return dither_gray_page(std::move(gray), w, h, rx, ry, opt, threads);
 }
 
 static void print_help() {
@@ -482,57 +479,79 @@ int main(int argc, char** argv) {
 
     auto t_all0 = Clock::now();
     std::vector<PageTask> tasks;
-    tasks.reserve(files.size());
-    for (const auto& f : files) {
-        std::string ext = to_lower(f.extension().string());
-        if (ext == ".tif" || ext == ".tiff") {
-            std::vector<uint8_t> bytes;
-            std::string err;
-            if (!read_file_bytes(f, bytes, err)) { std::cerr << "Fehler: " << err << "\n"; return 1; }
-            std::vector<sd::DecodedPage> pgs;
-            if (!sd::decode_tiff_pages(bytes, pgs, err)) { std::cerr << "Fehler (" << f.filename().string() << "): " << err << "\n"; return 1; }
-            int tot = static_cast<int>(pgs.size());
-            for (int k = 0; k < tot; ++k) {
-                PageTask t;
-                t.source_path = f; t.page_index = k; t.total_in_file = tot;
-                t.decoded = std::move(pgs[static_cast<size_t>(k)]);
-                t.predecoded = true;
-                tasks.push_back(std::move(t));
-            }
-        } else {
-            PageTask t; t.source_path = f;
-            tasks.push_back(std::move(t));
-        }
-    }
+    std::vector<PageResult> results;
+    const int cpus = sd::resolve_threads(0);
 
-    fs::path exe_dir = get_executable_dir(argc > 0 ? argv[0] : nullptr);
-    sd::Jbig2Lib jb2;
-    int cpus = sd::resolve_threads(0);
-    bool do_parallel = (tasks.size() > 1) && opt.parallel;
-    int bands_per_page = do_parallel ? std::max(1, cpus / static_cast<int>(std::min<size_t>(tasks.size(), static_cast<size_t>(cpus)))) : cpus;
-
-    bool is_multipage = (tasks.size() > 1) && (out_ext == ".pdf" || out_ext == ".jb2" || out_ext == ".jbig2");
-
-    std::vector<PageResult> results(tasks.size());
-    if (do_parallel) {
-        std::atomic<size_t> next_idx{0};
-        int nworkers = std::min<int>(cpus, static_cast<int>(tasks.size()));
-        sd::parallel_bands(nworkers, [&](int, int) {
+    auto process_pages = [&](size_t count, int max_page_workers, const auto& process_page) {
+        const size_t first = results.size();
+        results.resize(first + count);
+        const int workers = opt.parallel ? static_cast<int>(std::min(count, static_cast<size_t>(max_page_workers))) : 1;
+        const int threads = std::max(1, cpus / workers);
+        std::atomic<size_t> next{0};
+        sd::parallel_bands(workers, [&](int, int) {
             for (;;) {
-                size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= tasks.size()) break;
-                results[idx] = process_task(tasks[idx], opt, bands_per_page);
+                const size_t page = next.fetch_add(1, std::memory_order_relaxed);
+                if (page >= count) break;
+                try {
+                    results[first + page] = process_page(page, threads);
+                } catch (const std::bad_alloc&) {
+                    results[first + page].err = "Nicht genug Speicher fuer diese Seite.";
+                }
             }
         });
-    } else {
-        for (size_t i = 0; i < tasks.size(); ++i)
-            results[i] = process_task(tasks[i], opt, cpus);
-    }
-    auto t_dither = Clock::now();
+        for (size_t i = first; i < results.size(); ++i) {
+            if (results[i].ok) continue;
+            const auto& task = tasks[i];
+            std::cerr << "Fehler (" << task.source_path.string();
+            if (task.total_in_file > 1) std::cerr << ", Seite " << task.page_index + 1;
+            std::cerr << "): " << results[i].err << "\n";
+            return false;
+        }
+        return true;
+    };
 
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].ok) { std::cerr << "Fehler: " << results[i].err << "\n"; return 1; }
+    auto process_images = [&](size_t first, size_t last) {
+        if (first == last) return true;
+        for (size_t i = first; i < last; ++i) tasks.push_back({files[i]});
+        return process_pages(last - first, cpus, [&](size_t i, int threads) {
+            return process_image(files[first + i], opt, threads);
+        });
+    };
+
+    size_t first_image = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& path = files[i];
+        if (!is_tiff_input(path)) continue;
+        if (!process_images(first_image, i)) return 1;
+        first_image = i + 1;
+
+        std::vector<uint8_t> bytes;
+        std::vector<uint32_t> offsets;
+        std::string err;
+        if (!read_file_bytes(path, bytes, err) || !sd::list_tiff_pages(bytes, offsets, err)) {
+            std::cerr << "Fehler (" << path.string() << "): " << err << "\n";
+            return 1;
+        }
+        for (size_t page = 0; page < offsets.size(); ++page)
+            tasks.push_back({path, static_cast<int>(page), static_cast<int>(offsets.size())});
+
+        // Share the compressed input. Keep at most two decoded gray pages
+        // and their processing buffers in flight, even for long documents.
+        if (!process_pages(offsets.size(), std::min(cpus, 2), [&](size_t page, int threads) {
+            sd::DecodedPage decoded;
+            PageResult result;
+            if (!sd::decode_tiff_page(bytes, offsets[page], decoded, result.err)) return result;
+            return dither_gray_page(std::move(decoded.gray), decoded.width, decoded.height,
+                                    decoded.dpi_x, decoded.dpi_y, opt, threads);
+        })) return 1;
     }
+    if (!process_images(first_image, files.size())) return 1;
+    const auto t_dither = Clock::now();
+
+    const auto exe_dir = get_executable_dir(argc > 0 ? argv[0] : nullptr);
+    sd::Jbig2Lib jb2;
+    const bool is_multipage = (tasks.size() > 1) &&
+        (out_ext == ".pdf" || out_ext == ".jb2" || out_ext == ".jbig2");
 
     if (opt.clean_paper) {
         std::size_t removed = 0;
@@ -602,9 +621,10 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& r = results[i];
         std::string page_sfx;
-        if (tasks[i].total_in_file > 1 || (!output_arg.empty() && tasks.size() > 1)) {
-            char pbuf[16];
-            std::snprintf(pbuf, sizeof(pbuf), "_p%03zu", tasks.size() > 1 && tasks[i].total_in_file <= 1 ? (i + 1) : static_cast<size_t>(tasks[i].page_index + 1));
+        if (output_arg.empty() ? tasks[i].total_in_file > 1 : tasks.size() > 1) {
+            char pbuf[24];
+            const size_t page = output_arg.empty() ? static_cast<size_t>(tasks[i].page_index + 1) : i + 1;
+            std::snprintf(pbuf, sizeof(pbuf), "_p%03zu", page);
             page_sfx = pbuf;
         }
         fs::path target;

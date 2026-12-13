@@ -38,6 +38,13 @@ inline void parallel_for_rows(int total_rows, int nthr, Fn&& fn) {
 }
 
 template <typename Fn>
+inline void parallel_for_jobs(int jobs, int threads, Fn&& fn) {
+    parallel_for_rows(jobs, threads, [&](int first, int last) {
+        for (int job = first; job < last; ++job) fn(job);
+    });
+}
+
+template <typename Fn>
 inline void parallel_bands(int num_bands, Fn&& fn) {
     if (num_bands <= 1) {
         fn(0, 1);

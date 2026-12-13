@@ -947,7 +947,7 @@ static inline int local_clump_cost_u8(const uint8_t* b, int w, int y, int x) {
 
 static void run_constrained_dbs_c(
     const uint8_t* img_u8, const uint8_t* tm_half, uint8_t* out_packed,
-    int width, int height, int tm_w, int tm_h, const float* dither_val_lut, int num_bands
+    int width, int height, int tm_w, int tm_h, const float* dither_val_lut, int logical_bands, int threads
 ) {
     const int row_bytes = (width + 7) >> 3;
     const size_t total = (size_t)width * height;
@@ -963,7 +963,7 @@ static void run_constrained_dbs_c(
     }
 
     std::atomic<int> _red_any_active{0};
-    sd::parallel_for_rows((height - 6) - (5), num_bands, [&](int _r0, int _r1) {
+    sd::parallel_for_rows((height - 6) - (5), threads, [&](int _r0, int _r1) {
         int local_active = 0;
         for (int y = (5) + _r0; y < (5) + _r1; ++y) {
             int yh = y >> 1;
@@ -1015,7 +1015,7 @@ static void run_constrained_dbs_c(
         return;
     }
 
-    sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+    sd::parallel_for_rows(height, threads, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
             if (!row_need_e0[y]) continue;
             uint8_t* br = b + (size_t)y * width;
@@ -1032,7 +1032,7 @@ static void run_constrained_dbs_c(
         const float* src = (iter == 0) ? e0 : ce;
         const uint8_t* mask_h = (iter == 0) ? row_need_e0 : row_need_ce7;
         const uint8_t* mask_v = (iter == 0) ? row_need_ce7 : row_need_ce;
-        sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+        sd::parallel_for_rows(height, threads, [&](int _r0, int _r1) {
             for (int y = _r0; y < _r1; ++y) {
                 if (!mask_h[y]) continue;
                 const float* sr = src + (size_t)y * width;
@@ -1049,7 +1049,7 @@ static void run_constrained_dbs_c(
                 }
             }
         });
-        sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+        sd::parallel_for_rows(height, threads, [&](int _r0, int _r1) {
             for (int y = _r0; y < _r1; ++y) {
                 if (!mask_v[y]) continue;
                 float* dr = ce + (size_t)y * width;
@@ -1074,14 +1074,14 @@ static void run_constrained_dbs_c(
     const int dbs_y0 = 5;
     const int dbs_y1 = height - 6;
     const int dbs_rows = dbs_y1 - dbs_y0;
-    const int eff_bands = (dbs_rows >= 24) ? std::max(1, std::min(num_bands, dbs_rows / 24)) : 1;
+    const int eff_bands = std::clamp(dbs_rows / 24, 1, logical_bands);
     const int n_phases = (eff_bands > 1) ? 2 : 1;
 
     for (pass = 0; pass < 2; pass++) {
         for (int phase = 0; phase < n_phases; ++phase) {
-            sd::parallel_bands(eff_bands, [&](int bi, int nb) {
-                int by0 = dbs_y0 + (bi * dbs_rows) / nb;
-                int by1 = dbs_y0 + ((bi + 1) * dbs_rows) / nb;
+            sd::parallel_for_jobs(eff_bands, threads, [&](int bi) {
+                int by0 = dbs_y0 + static_cast<int>(static_cast<int64_t>(bi) * dbs_rows / eff_bands);
+                int by1 = dbs_y0 + static_cast<int>(static_cast<int64_t>(bi + 1) * dbs_rows / eff_bands);
                 int ym  = (by0 + by1) / 2;
                 int ys  = (n_phases == 1) ? by0 : ((phase == 0) ? by0 : ym);
                 int ye  = (n_phases == 1) ? by1 : ((phase == 0) ? ym  : by1);
@@ -1185,7 +1185,7 @@ static void run_constrained_dbs_c(
         }
     }
 
-    sd::parallel_for_rows(height, num_bands, [&](int _r0, int _r1) {
+    sd::parallel_for_rows(height, threads, [&](int _r0, int _r1) {
         for (int y = _r0; y < _r1; ++y) {
             if (!row_active[y] && (y == 0 || !row_active[y - 1])) continue;
             pack_row_01(b + (size_t)y * width, out_packed + (size_t)y * row_bytes, width);
@@ -1365,12 +1365,15 @@ extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* 
     const double rhs = 12.0 * 255.0 * ((double)p_low_text + 0.48 / safe_inv_span);
     const int64_t text_C = (int64_t)llround(rhs * (double)SCALE);
 
-    int num_bands = sd::resolve_threads(max_bands);
+    const int threads = sd::resolve_threads(max_bands);
+    // Diffusion starts with a fresh error buffer per band. Keep the boundaries
+    // independent of the worker budget so batch size and hardware cannot move the dots.
+    const int logical_bands = std::clamp(height / 24, 1, 8);
     std::atomic<int> alloc_err{0};
 
-    sd::parallel_bands(num_bands, [&](int band_i, int /*_sd_nb*/) {
-        int y_start = (band_i * height) / num_bands;
-        int y_end   = ((band_i + 1) * height) / num_bands;
+    sd::parallel_for_jobs(logical_bands, threads, [&](int band_i) {
+        int y_start = static_cast<int>(static_cast<int64_t>(band_i) * height / logical_bands);
+        int y_end   = static_cast<int>(static_cast<int64_t>(band_i + 1) * height / logical_bands);
         int y_sim_start = (mode == 5) ? y_start : ((y_start >= 12) ? (y_start - 12) : 0);
 
         float* err_curr = (mode == 5) ? NULL : (float*)calloc((size_t)width + 6, sizeof(float));
@@ -1429,7 +1432,7 @@ extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* 
     }
 
     if (hq_dbs && mode != 5 && width > 16 && height > 16) {
-        run_constrained_dbs_c(img_u8, tm_half, out_packed, width, height, tm_w, tm_h, dither_val_lut, num_bands);
+        run_constrained_dbs_c(img_u8, tm_half, out_packed, width, height, tm_w, tm_h, dither_val_lut, logical_bands, threads);
     }
 
     return 0;

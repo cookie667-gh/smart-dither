@@ -1,0 +1,140 @@
+"""Regression cases for reproducible rendering and scan import."""
+
+import ctypes
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+from PIL import Image, ImageOps, TiffImagePlugin
+
+
+def test_worker_budgets(library, source):
+    pipeline = library.sd_process_pipeline
+    pipeline.argtypes = (
+        [ctypes.c_void_p] * 3 + [ctypes.c_int] * 5 + [ctypes.c_float] * 5 +
+        [ctypes.c_int] * 3
+    )
+    pipeline.restype = ctypes.c_int
+    height, width = source.shape
+    tm_h, tm_w = (height + 1) // 2, (width + 1) // 2
+    mask = np.zeros((tm_h, tm_w), dtype=np.uint8)
+    mask[31:43, 13:78] = 1
+
+    def render(mode, hq, threads):
+        out = np.empty((height, (width + 7) // 8), dtype=np.uint8)
+        status = pipeline(source.ctypes.data, mask.ctypes.data, out.ctypes.data,
+                          width, height, tm_w, tm_h, mode, 1.0, 0.0, 1.0, 1.0,
+                          0.6, 0, hq, threads)
+        assert status == 0
+        return out.tobytes()
+
+    for mode, hq in ((0, 0), (1, 0), (4, 0), (4, 1), (5, 0)):
+        expected = render(mode, hq, 1)
+        for threads in (2, 4, 8):
+            assert render(mode, hq, threads) == expected, (mode, hq, threads)
+
+
+def test_batch(run, directory, source):
+    image = Image.fromarray(source)
+    inputs = [directory / f"source-{i}.png" for i in range(3)]
+    for i, path in enumerate(inputs):
+        image.crop((0, i, image.width, image.height)).save(path, dpi=(300, 300))
+    for options in ((), ("--hq",)):
+        label = "hq" if options else "standard"
+        one = directory / f"{label}-one.png"
+        batch = directory / f"{label}-batch.png"
+        serial = directory / f"{label}-serial.png"
+        run(inputs[0], "-o", one, *options)
+        run(*inputs, "-o", batch, *options)
+        run(*inputs, "-o", serial, "--no-parallel", *options)
+        assert one.read_bytes() == batch.with_stem(batch.stem + "_p001").read_bytes()
+        assert one.read_bytes() == serial.with_stem(serial.stem + "_p001").read_bytes()
+
+
+def test_orientation(run, directory):
+    # Asymmetric, binary geometry checks all orientations and catches a polarity
+    # or bit-order error without depending on the dithering implementation.
+    pixels = np.full((81, 129), 255, dtype=np.uint8)
+    pixels[5:21, 10:17] = 0
+    pixels[30:35, 38:90] = 0
+    pixels[61:76, 80:87] = 0
+    binary = Image.fromarray(pixels != 0)
+    transforms = (None, Image.Transpose.FLIP_LEFT_RIGHT, Image.Transpose.ROTATE_180,
+                  Image.Transpose.FLIP_TOP_BOTTOM, Image.Transpose.TRANSPOSE,
+                  Image.Transpose.ROTATE_270, Image.Transpose.TRANSVERSE,
+                  Image.Transpose.ROTATE_90)
+    dpi = (200, 300)
+    for orientation, transform in enumerate(transforms, start=1):
+        rotation = TiffImagePlugin.ImageFileDirectory_v2()
+        rotation[266] = 2
+        rotation[274] = orientation
+        path = directory / f"orientation-{orientation}.tif"
+        target = path.with_suffix(".png")
+        binary.save(path, tiffinfo=rotation, compression="tiff_lzw", dpi=dpi)
+        run(path, "-o", target)
+        expected = binary if transform is None else binary.transpose(transform)
+        with Image.open(target) as output:
+            assert np.array_equal(np.array(output), np.array(expected)), orientation
+            assert np.allclose(output.info["dpi"], dpi[::-1] if orientation >= 5 else dpi, atol=0.1)
+
+    # Align edges with JPEG blocks so the grayscale decode remains binary.
+    jpeg_image = Image.new("L", (128, 80), 255)
+    jpeg_image.paste(0, (8, 24, 40, 48))
+    exif = Image.Exif()
+    exif[274] = 6
+    jpeg = directory / "phone.jpg"
+    png = jpeg.with_suffix(".png")
+    jpeg_image.save(jpeg, exif=exif, quality=100, dpi=dpi)
+    run(jpeg, "-o", png)
+    with Image.open(jpeg) as source, Image.open(png) as output:
+        expected = ImageOps.exif_transpose(source)
+        assert np.array_equal(np.array(output), np.array(expected) > 127)
+        assert np.allclose(output.info["dpi"], dpi[::-1], atol=0.1)
+
+
+def test_document_order(run, directory):
+    expected = []
+    inputs = []
+    for doc in range(2):
+        pages = []
+        for i in range(2):
+            pixels = np.ones((29, 47), dtype=bool)
+            pixels[1:12, 1:4 + (doc * 2 + i) * 5] = False
+            pages.append(Image.fromarray(pixels))
+            expected.append(pixels)
+        # Match TIFF by signature even when its filename has another suffix.
+        source = directory / f"document-{doc}.{('tif', 'bin')[doc]}"
+        pages[0].save(source, format="TIFF", save_all=True, append_images=pages[1:],
+                      compression="tiff_lzw", dpi=(300, 300))
+        inputs.append(source)
+
+    out = directory / "document.png"
+    run(*inputs, "-o", out)
+    assert len(list(directory.glob("document_p*.png"))) == len(expected)
+    for i, pixels in enumerate(expected, start=1):
+        with Image.open(out.with_stem(f"{out.stem}_p{i:03d}")) as im:
+            assert np.array_equal(np.array(im), pixels), i
+
+
+def main():
+    executable = Path(sys.argv[1]).resolve()
+    library = ctypes.CDLL(str(Path(sys.argv[2]).resolve()))
+
+    def run(*args):
+        subprocess.run([executable, *args], check=True)
+
+    y, x = np.indices((513, 319))
+    source = (58 + ((7 * x + 3 * y) % 521) * 147 // 521).astype(np.uint8)
+    test_worker_budgets(library, source)
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        test_batch(run, directory, source)
+        test_orientation(run, directory)
+        test_document_order(run, directory)
+    print("Page rendering, orientation and TIFF ordering regressions passed")
+
+
+if __name__ == "__main__":
+    main()
