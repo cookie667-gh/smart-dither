@@ -544,19 +544,29 @@ static int recover_text_components(const uint8_t* image, int width, int height, 
     // Estimate stroke tone at full resolution, excluding light paper and edge
     // samples. Compare the lower quartile with the gray range using only the
     // counts at its bounds; a few very dark pixels cannot set the line's tone.
-    for (int y = 0; y < height; ++y) {
-        const int32_t* row = labels + (size_t)(y / 2) * w;
-        const uint8_t* source = image + (size_t)y * width;
-        for (int x = 0; x < width; ++x) {
-            const int line = components[row[x / 2]].tone_line;
+    for (int y = 0; y < h; ++y) {
+        const int32_t* row = labels + static_cast<size_t>(y) * w;
+        const uint8_t* upper = image + static_cast<size_t>(2 * y) * width;
+        const uint8_t* lower = 2 * y + 1 < height ? upper + width : nullptr;
+        for (int x = 0; x < w; ++x) {
+            const int line = components[row[x]].tone_line;
             if (!line) continue;
-            const int value = source[x];
-            if (value >= 180 || value * scale_inv >= 0.67f) continue;
-            const float tone = (value & ~3) * scale_inv;
             auto& stats = components[line];
-            ++stats.tone_samples;
-            stats.below_gray += tone < 0.215f;
-            stats.through_gray += tone <= 0.52f;
+            const auto collect = [&](uint8_t value) {
+                if (value >= 180 || value * scale_inv >= 0.67f) return;
+                const float tone = (value & ~3) * scale_inv;
+                ++stats.tone_samples;
+                stats.below_gray += tone < 0.215f;
+                stats.through_gray += tone <= 0.52f;
+            };
+            const int left = 2 * x;
+            const bool pair = left + 1 < width;
+            collect(upper[left]);
+            if (pair) collect(upper[left + 1]);
+            if (lower) {
+                collect(lower[left]);
+                if (pair) collect(lower[left + 1]);
+            }
         }
     }
     for (int id = 1; id <= count; ++id) {
