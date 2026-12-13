@@ -7,6 +7,7 @@
 #include <limits>
 #include <numeric>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -260,8 +261,12 @@ struct AlignedPatches {
     std::array<int, repeats> first_row;
 };
 
+using AlignmentCache = std::unordered_map<int, Patch>;
+// The cache holds at most about 6 MiB per active page and is local to one strip/direction.
+constexpr std::size_t max_cached_alignment_patches = 256;
+
 AlignedPatches align_patches(std::span<const uint8_t> gray, const View& view, int left,
-                             const Runs& events) {
+                             const Runs& events, AlignmentCache& alignment_cache) {
     static const Gaussian alignment(1.3, 3);
     const auto extract = [&](int first) {
         Patch patch(patch_area);
@@ -271,26 +276,37 @@ AlignedPatches align_patches(std::span<const uint8_t> gray, const View& view, in
         return patch;
     };
 
+    const auto blurred_at = [&](int first, Patch& scratch) -> const Patch& {
+        const auto cached = alignment_cache.find(first);
+        if (cached != alignment_cache.end()) return cached->second;
+        auto blurred = alignment(extract(first));
+        if (alignment_cache.size() < max_cached_alignment_patches)
+            return alignment_cache.emplace(first, std::move(blurred)).first->second;
+        scratch = std::move(blurred);
+        return scratch;
+    };
+    Patch reference_scratch, candidate_scratch;
     AlignedPatches out;
     out.first_row[0] = events[0].center() - patch_radius;
-    out.pixels[0] = extract(out.first_row[0]);
-    const auto reference = alignment(out.pixels[0]);
+    const auto& reference = blurred_at(out.first_row[0], reference_scratch);
     for (int k = 1; k < repeats; ++k) {
+        const int center = events[k].center() - patch_radius;
+        out.first_row[k] = center;
         double best = std::numeric_limits<double>::infinity();
         for (int shift = -4; shift <= 4; ++shift) {
-            const int first = events[k].center() - patch_radius + shift;
+            const int first = center + shift;
             if (first < 0 || first > view.rows() - patch_height) continue;
-            auto patch = extract(first);
-            const auto blurred = alignment(patch);
+            const auto& blurred = blurred_at(first, candidate_scratch);
             double cost = 0;
             for (int i = 0; i < patch_area; ++i) cost += std::abs(blurred[i] - reference[i]);
             if (cost < best) {
                 best = cost;
                 out.first_row[k] = first;
-                out.pixels[k] = std::move(patch);
             }
         }
     }
+    for (int k = 0; k < repeats; ++k)
+        out.pixels[k] = extract(out.first_row[k]);
     return out;
 }
 
@@ -401,10 +417,10 @@ void mark_target(const AlignedPatches& aligned, const std::array<Patch, repeats>
 }
 
 void compare_streaks(std::span<const uint8_t> gray, const View& view, int left,
-                     const Runs& events, Mask& marks) {
+                     const Runs& events, AlignmentCache& alignment_cache, Mask& marks) {
     static const Gaussian diffuse(1.3, 2.2);
     static const Gaussian profile(2, 5);
-    const auto aligned = align_patches(gray, view, left, events);
+    const auto aligned = align_patches(gray, view, left, events, alignment_cache);
     std::array<Patch, repeats> blurred, profiles;
     for (int k = 0; k < repeats; ++k) blurred[k] = diffuse(aligned.pixels[k]);
 
@@ -435,8 +451,36 @@ void compare_streaks(std::span<const uint8_t> gray, const View& view, int left,
         mark_target(aligned, blurred, profiles, expanded, halo_support, view, left, k, marks);
 }
 
-void scan_streaks(std::span<const uint8_t> gray, const View& view, Mask& marks) {
-    if (view.cols() < tile_width || view.rows() < 3 * min_pitch + 1) return;
+void find_streaks(std::span<const uint8_t> gray, const View& view, int left,
+                  const std::vector<int>& dark, const std::vector<int>& bright_prefix,
+                  Mask& marks) {
+    auto runs = row_runs(dark, 4, 35, 9, 38);
+    std::erase_if(runs, [&](Run run) {
+        const int first = run.center() - patch_radius;
+        if (first < 0 || first > view.rows() - patch_height) return true;
+        for (int start = std::max(0, first - 4); start <= std::min(view.rows() - patch_height, first + 4); ++start) {
+            const int end = start + patch_height;
+            if (bright_prefix[start + 8] - bright_prefix[start] >= .91 * 8 * tile_width &&
+                bright_prefix[end] - bright_prefix[end - 8] >= .91 * 8 * tile_width)
+                return false;
+        }
+        return true;
+    });
+    std::vector<double> starts;
+    for (auto run : runs) starts.push_back(run.first);
+    AlignmentCache alignment_cache;
+    periodic_sequences(starts, [&](const auto& group, double) {
+        const Runs events{runs[group[0]], runs[group[1]], runs[group[2]], runs[group[3]]};
+        compare_streaks(gray, view, left, events, alignment_cache, marks);
+    });
+}
+
+void scan_streaks(std::span<const uint8_t> gray, int width, int height, bool transpose,
+                  Mask& forward, Mask& backward) {
+    const View view{width, height, transpose, false};
+    const View reversed{width, height, transpose, true};
+    const int rows = view.rows();
+    if (view.cols() < tile_width || rows < 3 * min_pitch + 1) return;
     std::set<int> columns;
     const int last = view.cols() - tile_width;
     for (int col = 0; col <= last; col += 105) {
@@ -444,36 +488,42 @@ void scan_streaks(std::span<const uint8_t> gray, const View& view, Mask& marks) 
         columns.insert(last - col);
     }
 
-    std::vector<int> dark(view.rows()), bright(static_cast<std::size_t>(view.rows()) + 1);
+    std::vector<int> dark(rows), bright(rows), reverse_dark(rows);
+    std::vector<int> bright_prefix(static_cast<std::size_t>(rows) + 1);
+    std::vector<int> reverse_bright_prefix(static_cast<std::size_t>(rows) + 1);
     for (int left : columns) {
-        for (int y = 0; y < view.rows(); ++y) {
-            int d = 0, b = 0;
-            for (int x = left; x < left + tile_width; ++x) {
-                const auto pixel = gray[view.at(y, x)];
-                d += pixel < 180;
-                b += pixel >= 240;
+        if (view.transpose) {
+            // Sum across original rows while reading each row in storage order.
+            std::fill(dark.begin(), dark.end(), 0);
+            std::fill(bright.begin(), bright.end(), 0);
+            for (int col = left; col < left + tile_width; ++col) {
+                const auto* row = gray.data() + static_cast<std::size_t>(col) * view.width;
+                for (int y = 0; y < rows; ++y) {
+                    const auto pixel = row[y];
+                    dark[y] += pixel < 180;
+                    bright[y] += pixel >= 240;
+                }
             }
-            dark[y] = d;
-            bright[y + 1] = bright[y] + b;
+        } else {
+            for (int y = 0; y < rows; ++y) {
+                const auto* row = gray.data() + static_cast<std::size_t>(y) * view.width;
+                int d = 0, b = 0;
+                for (int x = left; x < left + tile_width; ++x) {
+                    d += row[x] < 180;
+                    b += row[x] >= 240;
+                }
+                dark[y] = d;
+                bright[y] = b;
+            }
         }
-        auto runs = row_runs(dark, 4, 35, 9, 38);
-        std::erase_if(runs, [&](Run run) {
-            const int first = run.center() - patch_radius;
-            if (first < 0 || first > view.rows() - patch_height) return true;
-            for (int start = std::max(0, first - 4); start <= std::min(view.rows() - patch_height, first + 4); ++start) {
-                const int end = start + patch_height;
-                if (bright[start + 8] - bright[start] >= .91 * 8 * tile_width &&
-                    bright[end] - bright[end - 8] >= .91 * 8 * tile_width)
-                    return false;
-            }
-            return true;
-        });
-        std::vector<double> starts;
-        for (auto run : runs) starts.push_back(run.first);
-        periodic_sequences(starts, [&](const auto& group, double) {
-            compare_streaks(gray, view, left,
-                            {runs[group[0]], runs[group[1]], runs[group[2]], runs[group[3]]}, marks);
-        });
+        // Both views use the same counts, traversed in opposite directions.
+        for (int y = 0; y < rows; ++y) {
+            bright_prefix[y + 1] = bright_prefix[y] + bright[y];
+            reverse_dark[y] = dark[rows - 1 - y];
+            reverse_bright_prefix[y + 1] = reverse_bright_prefix[y] + bright[rows - 1 - y];
+        }
+        find_streaks(gray, view, left, dark, bright_prefix, forward);
+        find_streaks(gray, reversed, left, reverse_dark, reverse_bright_prefix, backward);
     }
 }
 
@@ -769,8 +819,7 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
                 std::fill(forward.begin(), forward.end(), 0);
                 std::fill(backward.begin(), backward.end(), 0);
             }
-            scan_streaks(gray, {width, height, transpose, false}, forward);
-            scan_streaks(gray, {width, height, transpose, true}, backward);
+            scan_streaks(gray, width, height, transpose, forward, backward);
             for (std::size_t i = 0; i < pixels; ++i) {
                 marks[i] |= (forward[i] & backward[i]) & (roller | halo);
                 marks[i] |= (forward[i] | backward[i]) & protect;
