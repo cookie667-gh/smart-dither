@@ -254,6 +254,8 @@ def test_folder_rerun(run, directory, source):
     binary_out = binary.with_stem("scan_sa_sa")
     size = (first.stat().st_size + binary_out.stat().st_size) / 1024
     assert "Fertig in " in summary
+    assert "[structure_aware] Gespeichert:" in summary
+    assert "[1-Bit-FastPath | structure_aware] Gespeichert:" in summary
     assert f"2 Seiten neu geschrieben ({size:.2f} KiB) | 0 Seiten wiederverwendet" in summary
     assert "Profil" not in summary
     with Image.open(binary) as original, Image.open(binary_out) as output:

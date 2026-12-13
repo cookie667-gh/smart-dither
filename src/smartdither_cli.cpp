@@ -362,11 +362,11 @@ struct PageResult {
     int height = 0;
     float dpi_x = 300.0f;
     float dpi_y = 300.0f;
-    std::string backend;
     double ms_load = 0.0, ms_deskew = 0.0, ms_layout = 0.0, ms_binary = 0.0;
     double ms_prep = 0.0, ms_rlsa = 0.0, ms_dither = 0.0, ms_paper = 0.0;
     std::size_t paper_removed = 0;
     const char* paper_skip_reason = nullptr;
+    bool binary_fast_path = false;
     bool ok = false;
     std::string err;
 };
@@ -487,7 +487,7 @@ static PageResult dither_gray_page(
     const auto t_prep0 = Clock::now();
     res.ms_binary = ms_since(t_layout, t_prep0);
     if (binary) {
-        res.backend = "1-Bit-FastPath";
+        res.binary_fast_path = true;
         if (opt.clean_paper) res.paper_skip_reason = "1-Bit-Schnellpfad";
         res.ok = true;
         return res;
@@ -544,7 +544,6 @@ static PageResult dither_gray_page(
 
     res.ms_prep = ms_since(t_prep0, t_prep1);
     res.ms_rlsa = ms_since(t_prep1, t_rlsa);
-    res.backend = "C++20-Core";
     res.ok = true;
     return res;
 }
@@ -926,7 +925,8 @@ int main(int argc, char** argv) {
         }
         const auto t_sv1 = Clock::now();
         written_bytes += out_sz;
-        std::cout << "[" << r.backend << " | " << opt.method_name << "] Gespeichert: "
+        std::cout << "[" << (r.binary_fast_path ? "1-Bit-FastPath | " : "")
+                  << opt.method_name << "] Gespeichert: "
                   << target.string() << " (" << out_sz / 1024.0 << " KiB)\n";
         if (opt.profile) print_page_profile(tasks[i], r, opt, ms_since(t_sv0, t_sv1));
     }
