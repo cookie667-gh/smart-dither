@@ -118,6 +118,34 @@ def test_document_order(run, directory):
             assert np.array_equal(np.array(im), pixels), i
 
 
+def test_paper_cleanup(run, directory):
+    pixels = np.full((1315, 280), 255, dtype=np.uint8)
+    y, x = np.ogrid[-20:21, -69:71]
+    streaks = np.zeros_like(pixels, dtype=bool)
+    for i, (center, darkness) in enumerate(zip((120, 465, 810, 1155),
+                                               (95, 110, 126, 147), strict=True)):
+        region = np.s_[center - 20:center + 21, :140]
+        patch = 255 - darkness * np.exp(-0.5 * ((y / 5.3) ** 2 + ((x - i) / 31) ** 2))
+        pixels[region] = np.rint(patch).astype(np.uint8)
+        streaks[region] = True
+    # Similar-sized punctuation and an isolated dot have no roller evidence.
+    pixels[221:224, 210:213] = 100
+    pixels[221:224, 225:228] = 110
+    pixels[214:229, 215:219] = 42
+
+    scan = directory / "paper.png"
+    plain = directory / "paper-plain.png"
+    cleaned = directory / "paper-cleaned.png"
+    Image.fromarray(pixels).save(scan, dpi=(300, 300))
+    run(scan, "-o", plain)
+    run(scan, "-o", cleaned, "--clean-paper")
+    with Image.open(plain) as a, Image.open(cleaned) as b:
+        before, after = np.array(a), np.array(b)
+    assert np.any(~before & after & streaks), "Repeating marks were retained"
+    assert np.array_equal(before[~streaks], after[~streaks]), "Content outside the marks changed"
+    assert not np.any(before & ~after), "Cleanup added black pixels"
+
+
 def main():
     executable = Path(sys.argv[1]).resolve()
     library = ctypes.CDLL(str(Path(sys.argv[2]).resolve()))
@@ -133,7 +161,8 @@ def main():
         test_batch(run, directory, source)
         test_orientation(run, directory)
         test_document_order(run, directory)
-    print("Page rendering, orientation and TIFF ordering regressions passed")
+        test_paper_cleanup(run, directory)
+    print("Page rendering, orientation, TIFF order and paper cleanup regressions passed")
 
 
 if __name__ == "__main__":

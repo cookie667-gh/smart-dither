@@ -65,7 +65,7 @@ jobs:
               in_png = os.path.join(td, "grad.png")
               out_png = os.path.join(td, "grad_out.png")
               Image.fromarray(grad).save(in_png, dpi=(300, 300))
-              subprocess.run([exe, in_png, out_png, "--deskew", "--clean-borders", "--hq", "--profile"], check=True)
+              subprocess.run([exe, in_png, out_png, "--deskew", "--hq", "--profile"], check=True)
               with Image.open(out_png) as im:
                   assert im.mode == "1" and im.size == (400, 500), f"Unexpected PNG output: {im.mode}, {im.size}"
 
@@ -110,19 +110,7 @@ jobs:
                   yr = np.mean(np.where(~arr[175:225, 320])[0]) + 175
                   assert abs(yr - yl) < 3.0, f"Deskew failed: yl={yl}, yr={yr}"
 
-              # --clean-borders + dither modes (--fs, --burkes, --bayer4, --fit-a4)
-              cb_img = np.full((500, 400), 255, dtype=np.uint8)
-              cb_img[:12, :] = 0; cb_img[-12:, :] = 0; cb_img[:, :12] = 0; cb_img[:, -12:] = 0
-              cb_img[150:350, 120:280] = 60
-              cb_in = os.path.join(td, "cb_in.png")
-              cb_out = os.path.join(td, "cb_out.png")
-              Image.fromarray(cb_img).save(cb_in, dpi=(300, 300))
-              subprocess.run([exe, cb_in, cb_out, "--clean-borders"], check=True)
-              with Image.open(cb_out) as im:
-                  arr = np.asarray(im)
-                  assert np.all(arr[:5, :]), "Outer dark border not cleaned"
-                  assert np.any(~arr[180:320, 140:260]), "Center content missing after clean-borders"
-
+              # Alternative dithering modes and A4 fitting
               for flag in ("--fs", "--burkes", "--bayer4"):
                   m_out = os.path.join(td, f"mode_{flag[2:]}.png")
                   subprocess.run([exe, in_png, m_out, flag], check=True)

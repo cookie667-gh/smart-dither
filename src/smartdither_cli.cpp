@@ -160,9 +160,7 @@ struct Options {
     bool fit_a4 = false;
     bool fit_a4_explicit = false;
     bool deskew = false;
-    bool clean_borders = false;
     bool clean_paper = false;
-    bool clean_shadows = false;
     bool fast_jb2 = false;
     bool lossy_safe = false;
     bool parallel = true;
@@ -234,12 +232,6 @@ static PageResult dither_gray_page(
     auto t_pre0 = Clock::now();
     if (opt.deskew) {
         sd::deskew_gray(gray, w, h, max_bands);
-    }
-    if (opt.clean_borders) {
-        sd::clean_borders_gray(gray, w, h, dx, dy, max_bands);
-    }
-    if (opt.clean_shadows) {
-        sd::clean_shadows_gray(gray, w, h, dx, dy, max_bands);
     }
     auto t_pre1 = Clock::now();
 
@@ -381,8 +373,6 @@ static void print_help() {
         "  -o, --output <path>  Explicit output file path\n"
         "  --deskew             Straighten pages (+-5 deg, projection variance + confidence check)\n"
         "  --clean-paper        Conservatively clear corroborated paper marks (300 dpi)\n"
-        "  --clean-borders      Clean borders, hole punches and staples (whiteout outside content box)\n"
-        "  --clean-shadows      Lift flat background shadows while guarding local detail contrast\n"
         "  --hq                 High-quality 2-pass Constrained DBS refinement\n"
         "  --fs                 Classic Floyd-Steinberg dithering\n"
         "  --burkes             Burkes error diffusion\n"
@@ -423,8 +413,6 @@ int main(int argc, char** argv) {
         else if (a == "--bayer4") { opt.mode = SD_METHOD_BAYER4; opt.method_name = "bayer4"; opt.hq_dbs = false; }
         else if (a == "--deskew") opt.deskew = true;
         else if (a == "--clean-paper") opt.clean_paper = true;
-        else if (a == "--clean-borders") opt.clean_borders = true;
-        else if (a == "--clean-shadows") opt.clean_shadows = true;
         else if (a == "--fit-a4") { opt.fit_a4 = true; opt.fit_a4_explicit = true; }
         else if (a == "--no-fit") { opt.fit_a4 = false; opt.fit_a4_explicit = true; }
         else if (a == "--fast") opt.fast_jb2 = true;
