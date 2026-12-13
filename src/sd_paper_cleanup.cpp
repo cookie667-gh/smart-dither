@@ -126,20 +126,30 @@ struct Gaussian {
         const int ry = static_cast<int>(vertical.size()) / 2;
         const int rx = static_cast<int>(horizontal.size()) / 2;
         for (int y = 0; y < patch_height; ++y) {
-            for (int x = 0; x < tile_width; ++x) {
-                double sum = 0;
-                for (int d = -ry; d <= ry; ++d)
-                    sum += vertical[d + ry] * patch[patch_index(reflect(y + d, patch_height), x)];
-                mid[patch_index(y, x)] = static_cast<float>(sum);
+            std::array<double, tile_width> sums{};
+            for (int d = -ry; d <= ry; ++d) {
+                const float* row = patch.data() + patch_index(reflect(y + d, patch_height), 0);
+                const double weight = vertical[d + ry];
+                for (int x = 0; x < tile_width; ++x)
+                    sums[x] += weight * row[x];
             }
+            for (int x = 0; x < tile_width; ++x)
+                mid[patch_index(y, x)] = static_cast<float>(sums[x]);
         }
         for (int y = 0; y < patch_height; ++y) {
-            for (int x = 0; x < tile_width; ++x) {
-                double sum = 0;
-                for (int d = -rx; d <= rx; ++d)
-                    sum += horizontal[d + rx] * mid[patch_index(y, reflect(x + d, tile_width))];
-                result[patch_index(y, x)] = static_cast<float>(sum);
+            const float* row = mid.data() + patch_index(y, 0);
+            std::array<double, tile_width> sums{};
+            for (int d = -rx; d <= rx; ++d) {
+                const double weight = horizontal[d + rx];
+                for (int x = 0; x < rx; ++x)
+                    sums[x] += weight * row[reflect(x + d, tile_width)];
+                for (int x = rx; x < tile_width - rx; ++x)
+                    sums[x] += weight * row[x + d];
+                for (int x = tile_width - rx; x < tile_width; ++x)
+                    sums[x] += weight * row[reflect(x + d, tile_width)];
             }
+            for (int x = 0; x < tile_width; ++x)
+                result[patch_index(y, x)] = static_cast<float>(sums[x]);
         }
         return result;
     }

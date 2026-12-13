@@ -1037,31 +1037,30 @@ static void run_constrained_dbs_c(
                 if (!mask_h[y]) continue;
                 const float* sr = src + (size_t)y * width;
                 float* tr = tmp + (size_t)y * width;
-                for (int x = 0; x < width; x++) {
+                const auto filter = [&](int x) {
                     float acc = 0.0f;
-                    for (int k = -2; k <= 2; k++) {
-                        int xx = x + k;
-                        if (xx < 0) xx = 0;
-                        else if (xx >= width) xx = width - 1;
-                        acc += sr[xx] * DBS_G1D[k + 2];
-                    }
+                    for (int k = -2; k <= 2; k++)
+                        acc += sr[std::clamp(x + k, 0, width - 1)] * DBS_G1D[k + 2];
+                    tr[x] = acc;
+                };
+                for (int x = 0; x < 2; ++x) filter(x);
+                for (int x = 2; x < width - 2; ++x) {
+                    float acc = 0.0f;
+                    for (int k = -2; k <= 2; k++) acc += sr[x + k] * DBS_G1D[k + 2];
                     tr[x] = acc;
                 }
+                for (int x = width - 2; x < width; ++x) filter(x);
             }
         });
         sd::parallel_for_rows(height, threads, [&](int _r0, int _r1) {
             for (int y = _r0; y < _r1; ++y) {
                 if (!mask_v[y]) continue;
                 float* dr = ce + (size_t)y * width;
-                for (int x = 0; x < width; x++) {
-                    float acc = 0.0f;
-                    for (int k = -2; k <= 2; k++) {
-                        int yy = y + k;
-                        if (yy < 0) yy = 0;
-                        else if (yy >= height) yy = height - 1;
-                        acc += tmp[(size_t)yy * width + x] * DBS_G1D[k + 2];
-                    }
-                    dr[x] = acc;
+                std::fill_n(dr, width, 0.0f);
+                for (int k = -2; k <= 2; ++k) {
+                    const float* sr = tmp + (size_t)std::clamp(y + k, 0, height - 1) * width;
+                    const float weight = DBS_G1D[k + 2];
+                    for (int x = 0; x < width; ++x) dr[x] += sr[x] * weight;
                 }
             }
         });
