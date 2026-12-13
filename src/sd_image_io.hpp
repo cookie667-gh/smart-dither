@@ -8,7 +8,13 @@
 
 namespace sd {
 
-int read_jpeg_orientation(std::span<const uint8_t> bytes);
+struct ImageMetadata {
+    float dpi_x = 0.0f;
+    float dpi_y = 0.0f;
+    int orientation = 1;
+};
+
+ImageMetadata read_image_metadata(std::span<const uint8_t> bytes);
 
 bool decode_gray8_from_memory(const uint8_t* data,
                               size_t size,

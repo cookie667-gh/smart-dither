@@ -94,6 +94,57 @@ def test_orientation(run, directory):
         assert np.allclose(output.info["dpi"], dpi[::-1], atol=0.1)
 
 
+def test_density(run, directory):
+    image = Image.new("L", (128, 80), 255)
+    image.paste(0, (8, 24, 40, 48))
+
+    def export(source, expected_dpi, *options, suffix="", expected_size=None):
+        target = directory / (source.stem + suffix + "-density.png")
+        run(source, "-o", target, *options)
+        with Image.open(target) as output:
+            assert np.allclose(output.info["dpi"], expected_dpi, atol=0.1), (
+                source, output.info["dpi"], expected_dpi
+            )
+            if expected_size:
+                assert output.size == expected_size, (source, output.size)
+
+    # Cover both byte orders, physical units, orientation, and conflicting JFIF.
+    for endian, unit, resolutions, expected in (
+        ("<", 2, (600, 400), (400, 600)),
+        (">", 3, (100, 200), (508, 254)),
+    ):
+        exif = Image.Exif()
+        exif.endian = endian
+        exif[274] = 6
+        exif[282], exif[283] = map(TiffImagePlugin.IFDRational, resolutions)
+        exif[296] = unit
+        jpeg = directory / f"exif-{unit}.jpg"
+        jfif = {} if unit == 2 else {"dpi": (200, 300)}
+        image.save(jpeg, exif=exif, quality=100, **jfif)
+        export(jpeg, expected, expected_size=(80, 128))
+        export(jpeg, (240, 240), "--dpi", "240", suffix="-override", expected_size=(80, 128))
+
+    exif = Image.Exif()
+    exif[282] = TiffImagePlugin.IFDRational(600, 1)
+    exif[296] = 2
+    partial = directory / "partial-exif.jpg"
+    image.save(partial, exif=exif, dpi=(150, 200))
+    export(partial, (150, 200))
+
+    exif[283] = TiffImagePlugin.IFDRational(400, 1)
+    png = directory / "exif-in-png.png"
+    image.save(png, exif=exif)
+    export(png, (600, 400))
+    image.save(png, exif=exif, dpi=(240, 300))
+    export(png, (240, 300), suffix="-phys")
+
+    bmp = directory / "bitmap.bmp"
+    image.save(bmp, dpi=(150, 200))
+    export(bmp, (150, 200))
+    image.save(bmp, dpi=(0, 0))
+    export(bmp, (300, 300), suffix="-unspecified")
+
+
 def test_document_order(run, directory):
     expected = []
     inputs = []
@@ -160,9 +211,10 @@ def main():
         directory = Path(temp)
         test_batch(run, directory, source)
         test_orientation(run, directory)
+        test_density(run, directory)
         test_document_order(run, directory)
         test_paper_cleanup(run, directory)
-    print("Page rendering, orientation, TIFF order and paper cleanup regressions passed")
+    print("Page rendering, orientation, DPI, TIFF order and paper cleanup regressions passed")
 
 
 if __name__ == "__main__":

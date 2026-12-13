@@ -347,8 +347,7 @@ static PageResult process_image(const fs::path& path, const Options& opt, int th
     std::vector<uint8_t> file_bytes;
     if (!read_file_bytes(path, file_bytes, res.err)) return res;
 
-    float rx = 0.0f, ry = 0.0f;
-    sd::read_image_dpi(file_bytes, rx, ry);
+    auto metadata = sd::read_image_metadata(file_bytes);
 
     std::vector<uint8_t> gray;
     int w = 0, h = 0;
@@ -357,10 +356,10 @@ static PageResult process_image(const fs::path& path, const Options& opt, int th
         res.err = "Bild-Dekodierung fehlgeschlagen (" + path.string() + "): " + decode_err;
         return res;
     }
-    sd::orient_gray(gray, w, h, rx, ry, sd::read_jpeg_orientation(file_bytes));
+    sd::orient_gray(gray, w, h, metadata.dpi_x, metadata.dpi_y, metadata.orientation);
     std::vector<uint8_t>().swap(file_bytes);
 
-    return dither_gray_page(std::move(gray), w, h, rx, ry, opt, threads);
+    return dither_gray_page(std::move(gray), w, h, metadata.dpi_x, metadata.dpi_y, opt, threads);
 }
 
 static void print_help() {

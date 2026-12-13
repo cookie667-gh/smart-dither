@@ -4,10 +4,12 @@
 - Keep dithering and HQ refinement identical across single-page and batch runs, independent of the worker count.
 - Apply TIFF and JPEG orientation, including matching DPI axes, and preserve the page order when exporting multiple TIFF inputs to PNG.
 - Read TIFF FillOrder 2 and reject incomplete TIFF strips instead of padding damaged pages.
+- Import physical resolution from JPEG EXIF and BMP headers, with PNG EXIF as a fallback for pHYs.
 
 ### Changed
 - Decode TIFF pages as needed to limit the number of grayscale pages in memory.
 - Speed up the paper cleanup and HQ filters with equivalent output.
+- Count full-resolution text tones by RLSA mask cell with equivalent masks.
 
 ### Removed
 - Retire the legacy `--clean-borders` and `--clean-shadows` options. Corroborated marks can be treated with `--clean-paper`.

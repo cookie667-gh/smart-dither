@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -51,70 +52,6 @@ inline void append_png_chunk(std::vector<uint8_t>& out, const char type[4], cons
     append_be32(out, crc);
 }
 
-// Liest DPI aus PNG (pHYs) oder JPEG (JFIF); Fallback: 0.0f
-inline bool read_image_dpi(const std::vector<uint8_t>& file_bytes, float& dpi_x, float& dpi_y) {
-    dpi_x = 0.0f;
-    dpi_y = 0.0f;
-    const size_t n = file_bytes.size();
-    if (n < 24) return false;
-    const uint8_t* d = file_bytes.data();
-
-    // PNG pHYs Chunk
-    static const uint8_t png_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    if (std::memcmp(d, png_sig, 8) == 0) {
-        size_t pos = 8;
-        while (pos + 12 <= n) {
-            uint32_t len = (uint32_t(d[pos]) << 24) | (uint32_t(d[pos + 1]) << 16) |
-                           (uint32_t(d[pos + 2]) << 8) | uint32_t(d[pos + 3]);
-            if (len > n - pos - 12) break;
-            if (std::memcmp(d + pos + 4, "pHYs", 4) == 0 && len == 9) {
-                uint32_t ppux = (uint32_t(d[pos + 8]) << 24) | (uint32_t(d[pos + 9]) << 16) |
-                                (uint32_t(d[pos + 10]) << 8) | uint32_t(d[pos + 11]);
-                uint32_t ppuy = (uint32_t(d[pos + 12]) << 24) | (uint32_t(d[pos + 13]) << 16) |
-                                (uint32_t(d[pos + 14]) << 8) | uint32_t(d[pos + 15]);
-                uint8_t unit = d[pos + 16];
-                if (unit == 1 && ppux > 0 && ppuy > 0) {
-                    dpi_x = static_cast<float>(ppux * 0.0254);
-                    dpi_y = static_cast<float>(ppuy * 0.0254);
-                    return true;
-                }
-                return false;
-            }
-            if (std::memcmp(d + pos + 4, "IDAT", 4) == 0) break;
-            pos += 12 + len;
-        }
-        return false;
-    }
-
-    // JPEG JFIF APP0
-    if (d[0] == 0xFF && d[1] == 0xD8) {
-        size_t pos = 2;
-        while (pos + 4 < n) {
-            if (d[pos] != 0xFF) break;
-            uint8_t marker = d[pos + 1];
-            if (marker == 0xDA || marker == 0xD9) break;
-            uint16_t seg_len = static_cast<uint16_t>((d[pos + 2] << 8) | d[pos + 3]);
-            if (seg_len < 2 || pos + 2 + seg_len > n) break;
-            if (marker == 0xE0 && seg_len >= 16 && std::memcmp(d + pos + 4, "JFIF\0", 5) == 0) {
-                uint8_t units = d[pos + 11];
-                uint16_t xd = static_cast<uint16_t>((d[pos + 12] << 8) | d[pos + 13]);
-                uint16_t yd = static_cast<uint16_t>((d[pos + 14] << 8) | d[pos + 15]);
-                if (units == 1 && xd > 0 && yd > 0) {
-                    dpi_x = static_cast<float>(xd);
-                    dpi_y = static_cast<float>(yd);
-                    return true;
-                } else if (units == 2 && xd > 0 && yd > 0) {
-                    dpi_x = static_cast<float>(xd * 2.54);
-                    dpi_y = static_cast<float>(yd * 2.54);
-                    return true;
-                }
-            }
-            pos += 2 + seg_len;
-        }
-    }
-    return false;
-}
-
 // Schreibt echtes 1-Bit-PNG (bit_depth=1, color_type=0, pHYs-DPI, zlib)
 inline bool write_png_1bit(
     const std::filesystem::path& out_path,
@@ -145,8 +82,11 @@ inline bool write_png_1bit(
     };
     append_png_chunk(png, "IHDR", ihdr, 13);
 
-    uint32_t ppm_x = static_cast<uint32_t>(std::lround((dpi_x > 0 ? dpi_x : 300.0f) / 0.0254));
-    uint32_t ppm_y = static_cast<uint32_t>(std::lround((dpi_y > 0 ? dpi_y : 300.0f) / 0.0254));
+    const auto to_ppm = [](float dpi) {
+        const double ppm = (dpi > 0 ? dpi : 300.0f) / 0.0254;
+        return static_cast<uint32_t>(std::llround(std::min(ppm, static_cast<double>(UINT32_MAX))));
+    };
+    const uint32_t ppm_x = to_ppm(dpi_x), ppm_y = to_ppm(dpi_y);
     uint8_t phys[9] = {
         uint8_t((ppm_x >> 24) & 0xFF), uint8_t((ppm_x >> 16) & 0xFF), uint8_t((ppm_x >> 8) & 0xFF), uint8_t(ppm_x & 0xFF),
         uint8_t((ppm_y >> 24) & 0xFF), uint8_t((ppm_y >> 16) & 0xFF), uint8_t((ppm_y >> 8) & 0xFF), uint8_t(ppm_y & 0xFF),
