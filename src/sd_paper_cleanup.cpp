@@ -23,6 +23,12 @@ constexpr int patch_height = 2 * patch_radius + 1;
 constexpr int patch_area = tile_width * patch_height;
 constexpr int repeats = 4;
 constexpr int min_pitch = 300;
+constexpr int alignment_shift = 4;
+constexpr int collar_rows = 8;
+constexpr int bright_threshold = 240;
+constexpr double min_bright_in_collar = .91 * (collar_rows * tile_width);
+constexpr int sharp_delta = 34;
+constexpr double max_sharp_in_row = .20 * tile_width;
 
 enum Mark : uint8_t { roller = 1, protect = 2, halo = 4, toner = 8 };
 
@@ -293,7 +299,7 @@ AlignedPatches align_patches(std::span<const uint8_t> gray, const View& view, in
         const int center = events[k].center() - patch_radius;
         out.first_row[k] = center;
         double best = std::numeric_limits<double>::infinity();
-        for (int shift = -4; shift <= 4; ++shift) {
+        for (int shift = -alignment_shift; shift <= alignment_shift; ++shift) {
             const int first = center + shift;
             if (first < 0 || first > view.rows() - patch_height) continue;
             const auto& blurred = blurred_at(first, candidate_scratch);
@@ -336,18 +342,18 @@ Patch align_peer(const Patch& patch, const Patch& target, const Patch& profile) 
 }
 
 bool plausible_streaks(const std::array<Patch, repeats>& patches, const Mask& support, int area) {
-    constexpr int collar_size = 8 * tile_width;
+    constexpr int collar_size = collar_rows * tile_width;
     for (int k = 0; k < repeats; ++k) {
         const auto& patch = patches[k];
-        const auto bright = [](float p) { return p >= 240; };
-        if (std::count_if(patch.begin(), patch.begin() + collar_size, bright) < .91 * collar_size ||
-            std::count_if(patch.end() - collar_size, patch.end(), bright) < .91 * collar_size)
+        const auto bright = [](float p) { return p >= bright_threshold; };
+        if (std::count_if(patch.begin(), patch.begin() + collar_size, bright) < min_bright_in_collar ||
+            std::count_if(patch.end() - collar_size, patch.end(), bright) < min_bright_in_collar)
             return false;
         for (int y = 1; y < patch_height; ++y) {
             int sharp = 0;
             for (int x = 0; x < tile_width; ++x)
-                sharp += std::abs(patch[patch_index(y, x)] - patch[patch_index(y - 1, x)]) > 34;
-            if (sharp > .20 * tile_width) return false;
+                sharp += std::abs(patch[patch_index(y, x)] - patch[patch_index(y - 1, x)]) > sharp_delta;
+            if (sharp > max_sharp_in_row) return false;
         }
         for (int j = k + 1; j < repeats; ++j) {
             double difference = 0;
@@ -454,23 +460,75 @@ void compare_streaks(std::span<const uint8_t> gray, const View& view, int left,
 void find_streaks(std::span<const uint8_t> gray, const View& view, int left,
                   const std::vector<int>& dark, const std::vector<int>& bright_prefix,
                   Mask& marks) {
+    const int last = view.rows() - patch_height;
+    const auto has_bright_collars = [&](int first) {
+        const int end = first + patch_height;
+        return bright_prefix[first + collar_rows] - bright_prefix[first] >= min_bright_in_collar &&
+               bright_prefix[end] - bright_prefix[end - collar_rows] >= min_bright_in_collar;
+    };
     auto runs = row_runs(dark, 4, 35, 9, 38);
     std::erase_if(runs, [&](Run run) {
         const int first = run.center() - patch_radius;
-        if (first < 0 || first > view.rows() - patch_height) return true;
-        for (int start = std::max(0, first - 4); start <= std::min(view.rows() - patch_height, first + 4); ++start) {
-            const int end = start + patch_height;
-            if (bright_prefix[start + 8] - bright_prefix[start] >= .91 * 8 * tile_width &&
-                bright_prefix[end] - bright_prefix[end - 8] >= .91 * 8 * tile_width)
-                return false;
+        if (first < 0 || first > last) return true;
+        for (int start = std::max(0, first - alignment_shift);
+             start <= std::min(last, first + alignment_shift); ++start) {
+            if (has_bright_collars(start)) return false;
         }
         return true;
     });
     std::vector<double> starts;
     for (auto run : runs) starts.push_back(run.first);
     AlignmentCache alignment_cache;
+    std::vector<int8_t> raw_windows, sharp_rows;
+    const auto raw_window_ok = [&](int first) {
+        auto& cached = raw_windows[first];
+        if (cached >= 0) return cached != 0;
+        const int end = first + patch_height;
+        if (!has_bright_collars(first)) {
+            cached = 0;
+            return false;
+        }
+        for (int y = first + 1; y < end; ++y) {
+            auto& bad_row = sharp_rows[y];
+            if (bad_row < 0) {
+                int sharp = 0;
+                for (int x = left; x < left + tile_width; ++x) {
+                    const int previous = gray[view.at(y - 1, x)];
+                    const int pixel = gray[view.at(y, x)];
+                    sharp += std::abs(pixel - previous) > sharp_delta;
+                    if (sharp > max_sharp_in_row) break;
+                }
+                bad_row = sharp > max_sharp_in_row;
+            }
+            if (bad_row) {
+                cached = 0;
+                return false;
+            }
+        }
+        cached = 1;
+        return true;
+    };
     periodic_sequences(starts, [&](const auto& group, double) {
         const Runs events{runs[group[0]], runs[group[1]], runs[group[2]], runs[group[3]]};
+        if (raw_windows.empty()) {
+            raw_windows.resize(static_cast<std::size_t>(last) + 1, -1);
+            sharp_rows.resize(view.rows(), -1);
+        }
+        // The reference is fixed. A peer can use any offset in the usual alignment search.
+        // Keep the full alignment search when each peer has a window that could pass.
+        if (!raw_window_ok(events[0].center() - patch_radius)) return;
+        for (int k = 1; k < repeats; ++k) {
+            const int center = events[k].center() - patch_radius;
+            bool plausible = false;
+            for (int first = std::max(0, center - alignment_shift);
+                 first <= std::min(last, center + alignment_shift); ++first) {
+                if (raw_window_ok(first)) {
+                    plausible = true;
+                    break;
+                }
+            }
+            if (!plausible) return;
+        }
         compare_streaks(gray, view, left, events, alignment_cache, marks);
     });
 }
@@ -501,7 +559,7 @@ void scan_streaks(std::span<const uint8_t> gray, int width, int height, bool tra
                 for (int y = 0; y < rows; ++y) {
                     const auto pixel = row[y];
                     dark[y] += pixel < 180;
-                    bright[y] += pixel >= 240;
+                    bright[y] += pixel >= bright_threshold;
                 }
             }
         } else {
@@ -510,7 +568,7 @@ void scan_streaks(std::span<const uint8_t> gray, int width, int height, bool tra
                 int d = 0, b = 0;
                 for (int x = left; x < left + tile_width; ++x) {
                     d += row[x] < 180;
-                    b += row[x] >= 240;
+                    b += row[x] >= bright_threshold;
                 }
                 dark[y] = d;
                 bright[y] = b;
