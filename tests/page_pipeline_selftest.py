@@ -10,6 +10,48 @@ import numpy as np
 from PIL import Image, ImageOps, TiffImagePlugin
 
 
+def test_percentiles(library):
+    percentiles = library.sd_fast_percentiles_u8
+    percentiles.argtypes = (
+        [ctypes.c_void_p, ctypes.c_int, ctypes.c_int] + [ctypes.c_float] * 3 +
+        [ctypes.POINTER(ctypes.c_float)] * 3
+    )
+    percentiles.restype = None
+
+    screen = np.full((65, 101), 207, dtype=np.uint8)
+    screen[::4, ::4] = 253
+    white_runs = np.full((11, 13), 255, dtype=np.uint8)
+    white_runs[2, 4:8] = (28, 40, 100, 160)
+    white_runs[-1, -3:] = (0, 60, 127)
+    for image in (screen, np.roll(screen, 1, axis=1), white_runs):
+        height, width = image.shape
+        sorted_pixels = np.sort(image.ravel())
+        for requested in ((0.2, 2, 98), (0, 50, 100)):
+            values = [ctypes.c_float() for _ in requested]
+            percentiles(image.ctypes.data, width, height, *requested, *map(ctypes.byref, values))
+            expected = [sorted_pixels[int(ctypes.c_float(p).value * 0.01 * (image.size - 1))]
+                        for p in requested]
+            assert [v.value for v in values] == expected, (image.shape, requested)
+
+
+def test_print_screen(run, directory):
+    # Shift the print screen by one pixel while keeping a pale feature fixed.
+    # A sampled white point can make that feature disappear at one phase.
+    feature = np.s_[132:166, 152:288]
+    interior = np.s_[137:161, 160:280]
+    for phase in (0, 1):
+        gray = np.full((257, 513), 207, dtype=np.uint8)
+        gray[::4, phase::4] = 253
+        gray[feature] = 224
+        source = directory / f"screen-{phase}.png"
+        target = directory / f"screen-{phase}-out.png"
+        Image.fromarray(gray).save(source, dpi=(300, 300))
+        run(source, "-o", target)
+        with Image.open(target) as output:
+            ink = 1 - np.asarray(output)[interior].mean()
+        assert 0.09 <= ink <= 0.14, (phase, ink)
+
+
 def test_worker_budgets(library, source):
     pipeline = library.sd_process_pipeline
     pipeline.argtypes = (
@@ -206,15 +248,17 @@ def main():
 
     y, x = np.indices((513, 319))
     source = (58 + ((7 * x + 3 * y) % 521) * 147 // 521).astype(np.uint8)
+    test_percentiles(library)
     test_worker_budgets(library, source)
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         test_batch(run, directory, source)
+        test_print_screen(run, directory)
         test_orientation(run, directory)
         test_density(run, directory)
         test_document_order(run, directory)
         test_paper_cleanup(run, directory)
-    print("Page rendering, orientation, DPI, TIFF order and paper cleanup regressions passed")
+    print("Page rendering, tone percentiles, orientation, DPI, TIFF order and paper cleanup regressions passed")
 
 
 if __name__ == "__main__":

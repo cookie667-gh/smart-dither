@@ -1459,15 +1459,35 @@ extern "C" SD_API void sd_fast_percentiles_u8(
         if (out_v3) *out_v3 = 0.0f;
         return;
     }
-    uint64_t hist[256] = {0};
-    uint64_t total = 0;
-    for (int y = 0; y < height; y += 4) {
-        const uint8_t* row = img_u8 + (size_t)y * width;
-        for (int x = 0; x < width; x += 4) {
-            hist[row[x]]++;
-            total++;
+    const size_t total = static_cast<size_t>(width) * height;
+    constexpr size_t block_size = sizeof(uint64_t);
+    const size_t block_end = total / block_size * block_size;
+    uint64_t bins[block_size][256]{};
+    uint64_t white = 0;
+    for (size_t i = 0; i < block_end; i += block_size) {
+        uint64_t block;
+        std::memcpy(&block, img_u8 + i, sizeof(block));
+        if (block == UINT64_MAX) {
+            white += block_size;
+        } else {
+            // Independent counters avoid updating the same bin for adjacent pixels.
+            ++bins[0][img_u8[i]];
+            ++bins[1][img_u8[i + 1]];
+            ++bins[2][img_u8[i + 2]];
+            ++bins[3][img_u8[i + 3]];
+            ++bins[4][img_u8[i + 4]];
+            ++bins[5][img_u8[i + 5]];
+            ++bins[6][img_u8[i + 6]];
+            ++bins[7][img_u8[i + 7]];
         }
     }
+    for (size_t i = block_end; i < total; ++i) ++bins[0][img_u8[i]];
+    bins[0][255] += white;
+
+    uint64_t hist[256]{};
+    for (int value = 0; value < 256; ++value)
+        for (const auto& lane : bins) hist[value] += lane[value];
+
     auto pick = [&](float p) -> float {
         if (total == 0) return 0.0f;
         if (p < 0.0f) p = 0.0f;

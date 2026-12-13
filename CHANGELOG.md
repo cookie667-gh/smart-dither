@@ -10,6 +10,7 @@
 - Decode TIFF pages as needed to limit the number of grayscale pages in memory.
 - Speed up the paper cleanup and HQ filters with equivalent output.
 - Count full-resolution text tones by RLSA mask cell with equivalent masks.
+- Calculate tone percentiles from the full grayscale histogram to avoid aliasing with periodic print screens.
 
 ### Removed
 - Retire the legacy `--clean-borders` and `--clean-shadows` options. Corroborated marks can be treated with `--clean-paper`.

@@ -32,7 +32,7 @@ extern "C" {
 #define SD_METHOD_STRUCTURE_AWARE 4
 #define SD_METHOD_BAYER4          5
 
-/* Fast 256-bin histogram percentiles on 1/16 subsampled 8-bit grayscale */
+/* Exact 256-bin histogram percentiles over all 8-bit grayscale pixels */
 SD_API void sd_fast_percentiles_u8(
     const uint8_t* img_u8,
     int width,
