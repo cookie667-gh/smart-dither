@@ -25,9 +25,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <new>
+#include <optional>
 #include <regex>
 #include <set>
 #include <stdexcept>
@@ -117,6 +119,40 @@ static fs::path next_available_path(const fs::path& path) {
     return {};
 }
 
+struct InputStatistics {
+    bool profile;
+    size_t reused_pages = 0;
+    size_t skipped_pngs = 0;
+
+    void skip_png(const fs::path& path, const char* reason) {
+        ++skipped_pngs;
+        if (profile)
+            std::cout << "Als Eingabe uebersprungen: " << path.string() << " | " << reason << "\n";
+    }
+
+    void reuse(const fs::path& path, size_t count, int tiff_page = 0) {
+        reused_pages += count;
+        if (!profile) return;
+        std::cout << "Wiederverwendet: " << path.string();
+        if (tiff_page > 0) std::cout << " | TIFF-Seite " << tiff_page;
+        else std::cout << " | " << count << (count == 1 ? " Seite" : " Seiten");
+        std::cout << " | passende Ausgabe bereits vorhanden\n";
+    }
+};
+
+static void print_summary(Clock::time_point start, size_t written_pages, uintmax_t bytes,
+                          const InputStatistics& input) {
+    if (input.skipped_pngs > 0)
+        std::cout << "Ordnersuche: " << input.skipped_pngs
+                  << (input.skipped_pngs == 1 ? " eigene PNG-Ausgabe" : " eigene PNG-Ausgaben")
+                  << " als Eingabe uebersprungen.\n";
+    std::cout << "Fertig in " << ms_since(start, Clock::now()) / 1000.0 << " s | "
+              << written_pages << (written_pages == 1 ? " Seite" : " Seiten")
+              << " neu geschrieben (" << static_cast<double>(bytes) / 1024.0 << " KiB) | "
+              << input.reused_pages << (input.reused_pages == 1 ? " Seite" : " Seiten")
+              << " wiederverwendet\n";
+}
+
 struct CompletedPages {
     int total = 0;
     std::set<int> written;
@@ -184,7 +220,7 @@ static bool has_legacy_source(const fs::path& path, const std::set<std::string>&
 }
 
 static void select_directory_inputs(const std::vector<fs::path>& files, const std::string& settings,
-                                    std::vector<InputFile>& out, size_t& skipped) {
+                                    std::vector<InputFile>& out, InputStatistics& stats) {
     std::set<std::string> stems, tiff_stems;
     for (const auto& file : files) {
         const auto stem = to_lower(file.stem().string());
@@ -200,9 +236,10 @@ static void select_directory_inputs(const std::vector<fs::path>& files, const st
             ? sd::inspect_png_output(file) : sd::PngOutputInfo{};
         if (info.tag) {
             if (info.complete && !settings.empty()) record_completed_page(completed, *info.tag);
-            ++skipped;
+            stats.skip_png(file, info.complete ? "eigene PNG-Ausgabe"
+                                              : "unvollstaendige eigene PNG-Ausgabe");
         } else if (info.legacy && info.complete && has_legacy_source(file, stems, tiff_stems)) {
-            ++skipped;
+            stats.skip_png(file, "aeltere Smart-Dither-Ausgabe (Name und PNG-Aufbau)");
         } else {
             sources.push_back(file);
         }
@@ -212,7 +249,7 @@ static void select_directory_inputs(const std::vector<fs::path>& files, const st
         auto key = settings.empty() ? std::string{} : png_source_key(source, settings);
         const auto match = completed.find(key);
         if (match != completed.end() && match->second.complete()) {
-            ++skipped;
+            stats.reuse(source, match->second.written.size());
             continue;
         }
         InputFile input{source, std::move(key)};
@@ -222,7 +259,7 @@ static void select_directory_inputs(const std::vector<fs::path>& files, const st
 }
 
 static bool expand_inputs(const std::vector<std::string>& raw_args, const std::string& settings,
-                          std::vector<InputFile>& out, size_t& skipped) {
+                          std::vector<InputFile>& out, InputStatistics& stats) {
     bool all_found = true;
     for (const auto& arg : raw_args) {
         const fs::path path(arg);
@@ -269,7 +306,7 @@ static bool expand_inputs(const std::vector<std::string>& raw_args, const std::s
         }
         std::sort(matches.begin(), matches.end(), natural_less);
         if (directory) {
-            select_directory_inputs(matches, settings, out, skipped);
+            select_directory_inputs(matches, settings, out, stats);
         } else {
             for (const auto& file : matches)
                 out.push_back({file, settings.empty() ? std::string{} : png_source_key(file, settings)});
@@ -326,11 +363,33 @@ struct PageResult {
     float dpi_x = 300.0f;
     float dpi_y = 300.0f;
     std::string backend;
-    double ms_pre = 0.0, ms_prep = 0.0, ms_rlsa = 0.0, ms_core = 0.0;
+    double ms_load = 0.0, ms_deskew = 0.0, ms_layout = 0.0, ms_binary = 0.0;
+    double ms_prep = 0.0, ms_rlsa = 0.0, ms_dither = 0.0, ms_paper = 0.0;
     std::size_t paper_removed = 0;
+    const char* paper_skip_reason = nullptr;
     bool ok = false;
     std::string err;
 };
+
+static void print_page_profile(const PageTask& task, const PageResult& page, const Options& opt,
+                               std::optional<double> output_ms = std::nullopt) {
+    std::cout << "  Profil: " << task.source->path.string();
+    if (task.total_in_file > 1)
+        std::cout << " | TIFF-Seite " << task.page_index + 1 << " von " << task.total_in_file;
+    std::cout << "\n"
+              << "    Laden/Dekodieren " << page.ms_load << " ms | Entzerren " << page.ms_deskew
+              << " ms | Skalierung/Layout " << page.ms_layout << " ms | Binaerpruefung "
+              << page.ms_binary << " ms\n"
+              << "    Tonwerte " << page.ms_prep << " ms | RLSA " << page.ms_rlsa
+              << (opt.hq_dbs ? " ms | Dithering+HQ " : " ms | Dithering ") << page.ms_dither << " ms";
+    if (opt.clean_paper) std::cout << " | Papierbereinigung " << page.ms_paper << " ms";
+    if (output_ms) std::cout << " | Kodieren/Schreiben " << *output_ms << " ms";
+    std::cout << "\n";
+    if (page.paper_skip_reason)
+        std::cout << "    Papierbereinigung uebersprungen: " << page.paper_skip_reason << "\n";
+    else if (opt.clean_paper)
+        std::cout << "    Papierbereinigung: " << page.paper_removed << " Pixel auf Weiss gesetzt.\n";
+}
 
 static int compute_jbig2_flags(const Options& opt) {
     if (opt.mode == SD_METHOD_BAYER4) return 8;
@@ -367,8 +426,8 @@ static PageResult dither_gray_page(
     }
     float dx = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dx > 0.0f ? raw_dx : 300.0f);
     float dy = (opt.dpi_override > 0.0f) ? opt.dpi_override : (raw_dy > 0.0f ? raw_dy : dx);
-    bool paper_at_scale = opt.clean_paper && !opt.upscale_2x &&
-                          std::fabs(dx - 300.0f) <= 2.0f && std::fabs(dy - 300.0f) <= 2.0f;
+    const bool paper_at_dpi = std::fabs(dx - 300.0f) <= 2.0f && std::fabs(dy - 300.0f) <= 2.0f;
+    bool resampled = opt.upscale_2x;
     const auto near_default_dpi = [&](float standard) {
         return std::fabs(dx - standard) < 1.0f && std::fabs(dy - standard) < 1.0f;
     };
@@ -380,7 +439,8 @@ static PageResult dither_gray_page(
     if (opt.deskew) {
         sd::deskew_gray(gray, w, h, max_bands);
     }
-    auto t_pre1 = Clock::now();
+    const auto t_pre1 = Clock::now();
+    res.ms_deskew = ms_since(t_pre0, t_pre1);
 
     if (opt.upscale_2x) {
         int nw = w * 2, nh = h * 2;
@@ -395,7 +455,7 @@ static PageResult dither_gray_page(
         int a4_w = static_cast<int>(std::lround(8.267716535 * dx));
         int a4_h = static_cast<int>(std::lround(11.692913386 * dy));
         if (w > a4_w || h > a4_h) {
-            paper_at_scale = false;
+            resampled = true;
             double sc = std::min(static_cast<double>(a4_w) / w, static_cast<double>(a4_h) / h);
             int nw = std::max(1, static_cast<int>(std::lround(w * sc)));
             int nh = std::max(1, static_cast<int>(std::lround(h * sc)));
@@ -417,19 +477,22 @@ static PageResult dither_gray_page(
         }
     }
 
+    const auto t_layout = Clock::now();
+    res.ms_layout = ms_since(t_pre1, t_layout);
     const int row_bytes = (w + 7) >> 3;
     res.packed.resize(static_cast<size_t>(h) * static_cast<size_t>(row_bytes));
     res.width = w; res.height = h; res.dpi_x = dx; res.dpi_y = dy;
 
-    if (sd_pack_1bit_if_binary(gray.data(), res.packed.data(), w, h) == 1) {
-        res.ms_pre = ms_since(t_pre0, t_pre1);
-        res.ms_prep = ms_since(t_pre1, Clock::now());
+    const bool binary = sd_pack_1bit_if_binary(gray.data(), res.packed.data(), w, h) == 1;
+    const auto t_prep0 = Clock::now();
+    res.ms_binary = ms_since(t_layout, t_prep0);
+    if (binary) {
         res.backend = "1-Bit-FastPath";
+        if (opt.clean_paper) res.paper_skip_reason = "1-Bit-Schnellpfad";
         res.ok = true;
         return res;
     }
 
-    auto t_prep0 = Clock::now();
     float p_white_inv = 1.0f, p_low_text = 0.0f, inv_span_text = 1.0f;
     if (!opt.no_stretch) {
         float p02 = 0.0f, p2 = 0.0f, p98 = 255.0f;
@@ -461,20 +524,26 @@ static PageResult dither_gray_page(
         res.err = "Dithering-Pipeline fehlgeschlagen.";
         return res;
     }
-    if (paper_at_scale) {
-        try {
-            res.paper_removed = sd::clean_paper(gray, res.packed, w, h);
-        } catch (const std::bad_alloc&) {
-            res.err = "Papierbereinigung fehlgeschlagen (Speicherfehler).";
-            return res;
+    const auto t_dither = Clock::now();
+    res.ms_dither = ms_since(t_rlsa, t_dither);
+    if (opt.clean_paper) {
+        if (resampled) {
+            res.paper_skip_reason = "Bildgroesse wurde durch Skalierung geaendert";
+        } else if (!paper_at_dpi) {
+            res.paper_skip_reason = "Eingabe-DPI ausserhalb 300 +/- 2";
+        } else {
+            try {
+                res.paper_removed = sd::clean_paper(gray, res.packed, w, h);
+                res.ms_paper = ms_since(t_dither, Clock::now());
+            } catch (const std::bad_alloc&) {
+                res.err = "Papierbereinigung fehlgeschlagen (Speicherfehler).";
+                return res;
+            }
         }
     }
-    auto t_core = Clock::now();
 
-    res.ms_pre  = ms_since(t_pre0, t_pre1);
     res.ms_prep = ms_since(t_prep0, t_prep1);
     res.ms_rlsa = ms_since(t_prep1, t_rlsa);
-    res.ms_core = ms_since(t_rlsa, t_core);
     res.backend = "C++20-Core";
     res.ok = true;
     return res;
@@ -490,6 +559,7 @@ static bool is_tiff_input(const fs::path& path) {
 }
 
 static PageResult process_image(const fs::path& path, const Options& opt, int threads) {
+    const auto t_load = Clock::now();
     PageResult res;
     std::vector<uint8_t> file_bytes;
     if (!read_file_bytes(path, file_bytes, res.err)) return res;
@@ -506,7 +576,10 @@ static PageResult process_image(const fs::path& path, const Options& opt, int th
     sd::orient_gray(gray, w, h, metadata.dpi_x, metadata.dpi_y, metadata.orientation);
     std::vector<uint8_t>().swap(file_bytes);
 
-    return dither_gray_page(std::move(gray), w, h, metadata.dpi_x, metadata.dpi_y, opt, threads);
+    const auto t_loaded = Clock::now();
+    res = dither_gray_page(std::move(gray), w, h, metadata.dpi_x, metadata.dpi_y, opt, threads);
+    res.ms_load = ms_since(t_load, t_loaded);
+    return res;
 }
 
 static void print_help() {
@@ -528,7 +601,7 @@ static void print_help() {
         "  --dpi <N>            Override input DPI (e.g. 300)\n"
         "  --fast               JBIG2 fast profile (flags=16)\n"
         "  --lossy-safe         JBIG2 Xerox-safe symbol profile (flags=6)\n"
-        "  --profile            Print stage timings (Pre/Prep/RLSA/Core/Save)\n"
+        "  --profile            Print individual stage timings and reuse/skip reasons\n"
         "  --version            Print version\n"
         "  -h, --help           Show this help message\n";
 }
@@ -608,20 +681,22 @@ int main(int argc, char** argv) {
         opt.fit_a4 = true;
     }
 
+    const auto t_all0 = Clock::now();
+    std::cout << std::fixed << std::setprecision(2);
     std::vector<InputFile> files;
-    size_t skipped = 0;
+    InputStatistics input_stats{opt.profile};
     const std::string settings = output_arg.empty() ? png_processing_settings(opt) : std::string{};
-    if (!expand_inputs(input_specs, settings, files, skipped)) return 1;
+    if (!expand_inputs(input_specs, settings, files, input_stats)) return 1;
+    if (opt.profile) std::cout << "Profil Eingabesuche: " << ms_since(t_all0, Clock::now()) << " ms\n";
     if (files.empty()) {
-        if (skipped > 0) {
-            std::cout << "Keine neuen Eingabeseiten im Ordner gefunden.\n";
+        if (input_stats.skipped_pngs > 0 || input_stats.reused_pages > 0) {
+            print_summary(t_all0, 0, 0, input_stats);
             return 0;
         }
         std::cerr << "Keine Eingabedateien gefunden.\n";
         return 1;
     }
 
-    auto t_all0 = Clock::now();
     std::vector<PageTask> tasks;
     std::vector<PageResult> results;
     const int cpus = sd::resolve_threads(0);
@@ -670,6 +745,7 @@ int main(int argc, char** argv) {
         if (!process_images(first_image, i)) return 1;
         first_image = i + 1;
 
+        const auto t_container = Clock::now();
         std::vector<uint8_t> bytes;
         std::vector<uint32_t> offsets;
         std::string err;
@@ -677,10 +753,16 @@ int main(int argc, char** argv) {
             std::cerr << "Fehler (" << path.string() << "): " << err << "\n";
             return 1;
         }
+        if (opt.profile)
+            std::cout << "Profil TIFF: " << path.string() << " | Lesen/Seitenverzeichnis "
+                      << ms_since(t_container, Clock::now()) << " ms\n";
         const int page_count = static_cast<int>(offsets.size());
         std::vector<size_t> pending;
         for (int page = 0; page < page_count; ++page) {
-            if (input.completed.contains(page + 1, page_count)) continue;
+            if (input.completed.contains(page + 1, page_count)) {
+                input_stats.reuse(path, 1, page + 1);
+                continue;
+            }
             pending.push_back(static_cast<size_t>(page));
             tasks.push_back({&input, page, page_count});
         }
@@ -689,16 +771,18 @@ int main(int argc, char** argv) {
         // Share the compressed input. Keep at most two decoded gray pages
         // and their processing buffers in flight, even for long documents.
         if (!process_pages(pending.size(), std::min(cpus, 2), [&](size_t page, int threads) {
+            const auto t_load = Clock::now();
             sd::DecodedPage decoded;
             PageResult result;
             if (!sd::decode_tiff_page(bytes, offsets[pending[page]], decoded, result.err)) return result;
-            return dither_gray_page(std::move(decoded.gray), decoded.width, decoded.height,
-                                    decoded.dpi_x, decoded.dpi_y, opt, threads);
+            const auto t_loaded = Clock::now();
+            result = dither_gray_page(std::move(decoded.gray), decoded.width, decoded.height,
+                                      decoded.dpi_x, decoded.dpi_y, opt, threads);
+            result.ms_load = ms_since(t_load, t_loaded);
+            return result;
         })) return 1;
     }
     if (!process_images(first_image, files.size())) return 1;
-    const auto t_dither = Clock::now();
-
     const auto exe_dir = get_executable_dir(argc > 0 ? argv[0] : nullptr);
     sd::Jbig2Lib jb2;
     const bool is_multipage = (tasks.size() > 1) &&
@@ -728,6 +812,7 @@ int main(int argc, char** argv) {
         }
         const fs::path abs_out = next_available_path(fs::absolute(output_arg));
         if (abs_out.empty()) return 1;
+        const auto t_save = Clock::now();
         size_t out_sz = 0;
         if (out_ext == ".pdf") {
             if (!jb2.encode_pdf || !jb2.free_pdf_output) {
@@ -752,18 +837,21 @@ int main(int argc, char** argv) {
                 std::cerr << "JBIG2-Speicherfehler: " << abs_out.string() << "\n"; return 1;
             }
         }
-        auto t_end = Clock::now();
-        std::cout << "[" << results[0].backend << " | " << opt.method_name << " | " << tasks.size() << " Seiten] "
+        const auto t_saved = Clock::now();
+        std::cout << "[" << opt.method_name << " | " << tasks.size() << " Seiten] "
                   << (out_ext == ".pdf" ? "Multi-Page-PDF" : "Multi-Page-JBIG2") << " gespeichert: "
-                  << abs_out.string() << " (" << (ms_since(t_all0, t_end) / 1000.0) << " s, "
-                  << (out_sz / 1024.0) << " KB)\n";
+                  << abs_out.string() << " (" << out_sz / 1024.0 << " KiB)\n";
         if (opt.profile) {
-            std::cout << "  Profile: Dither " << ms_since(t_all0, t_dither) << " ms | Encode+Save "
-                      << ms_since(t_dither, t_end) << " ms | DLL: " << jb2.loaded_path << "\n";
+            for (size_t i = 0; i < tasks.size(); ++i)
+                print_page_profile(tasks[i], results[i], opt);
+            std::cout << "  Profil Gesamtausgabe: Kodieren/Schreiben " << ms_since(t_save, t_saved)
+                      << " ms | Bibliothek: " << jb2.loaded_path << "\n";
         }
+        print_summary(t_all0, tasks.size(), out_sz, input_stats);
         return 0;
     }
 
+    uintmax_t written_bytes = 0;
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& r = results[i];
         std::string page_sfx;
@@ -790,7 +878,8 @@ int main(int argc, char** argv) {
         if (target.empty()) return 1;
         std::string ext = to_lower(target.extension().string());
 
-        auto t_sv0 = Clock::now();
+        const auto t_sv0 = Clock::now();
+        size_t out_sz = 0;
         if (ext == ".png") {
             std::string tag;
             const auto& task = tasks[i];
@@ -798,13 +887,12 @@ int main(int argc, char** argv) {
                 tag = task.source->png_key + ':' + std::to_string(task.page_index + 1) + '/' +
                       std::to_string(task.total_in_file);
             }
-            if (!sd::write_png_1bit(target, r.packed.data(), r.width, r.height, r.dpi_x, r.dpi_y, tag)) {
+            if (!sd::write_png_1bit(target, r.packed.data(), r.width, r.height, r.dpi_x, r.dpi_y, tag, out_sz)) {
                 std::cerr << "PNG-Speicherfehler: " << target.string() << "\n"; return 1;
             }
         } else if (ext == ".jb2" || ext == ".jbig2" || ext == ".pdf") {
             if (!jb2.load(exe_dir)) { std::cerr << "Fehler: jbig2_wic.dll / libjbig2.so nicht gefunden.\n"; return 1; }
             uint8_t* out_buf = nullptr;
-            size_t out_sz = 0;
             if (ext == ".pdf") {
                 if (!jb2.encode_pdf || !jb2.free_pdf_output) { std::cerr << "DLL unterstuetzt jbig2_encode_pdf_1bpp nicht.\n"; return 1; }
                 std::vector<sd::Jbig2PageInput> pg{{ r.packed.data(),
@@ -836,18 +924,12 @@ int main(int argc, char** argv) {
         } else {
             std::cerr << "Nicht unterstuetztes Ausgabeformat: " << ext << "\n"; return 1;
         }
-        auto t_sv1 = Clock::now();
-        std::error_code sz_ec;
-        auto fsz = fs::file_size(target, sz_ec);
-        double kb = sz_ec ? 0.0 : (static_cast<double>(fsz) / 1024.0);
+        const auto t_sv1 = Clock::now();
+        written_bytes += out_sz;
         std::cout << "[" << r.backend << " | " << opt.method_name << "] Gespeichert: "
-                  << target.string() << " (" << kb << " KB)\n";
-        if (opt.profile) {
-            std::cout << "  Profile: Pre " << r.ms_pre << " ms | Prep " << r.ms_prep << " ms | RLSA " << r.ms_rlsa
-                      << " ms | Core " << r.ms_core << " ms | Save " << ms_since(t_sv0, t_sv1) << " ms\n";
-        }
+                  << target.string() << " (" << out_sz / 1024.0 << " KiB)\n";
+        if (opt.profile) print_page_profile(tasks[i], r, opt, ms_since(t_sv0, t_sv1));
     }
+    print_summary(t_all0, tasks.size(), written_bytes, input_stats);
     return 0;
 }
-
-

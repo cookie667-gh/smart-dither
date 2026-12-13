@@ -249,14 +249,20 @@ def test_folder_rerun(run, directory, source):
     binary = folder / "scan_sa.png"
     Image.fromarray(source < 96).save(binary, dpi=(300, 300))
 
-    run(folder)
+    summary = run(folder)
     first = scan.with_stem("scan_sa_01")
     binary_out = binary.with_stem("scan_sa_sa")
-    assert first.is_file()
+    size = (first.stat().st_size + binary_out.stat().st_size) / 1024
+    assert "Fertig in " in summary
+    assert f"2 Seiten neu geschrieben ({size:.2f} KiB) | 0 Seiten wiederverwendet" in summary
+    assert "Profil" not in summary
     with Image.open(binary) as original, Image.open(binary_out) as output:
         assert np.array_equal(np.array(original), np.array(output))
     snapshot = {p.name: p.read_bytes() for p in folder.iterdir()}
-    run(folder)
+    summary = run(folder)
+    assert "0 Seiten neu geschrieben (0.00 KiB) | 2 Seiten wiederverwendet" in summary
+    assert "Ordnersuche: 2 eigene PNG-Ausgaben" in summary
+    assert "Wiederverwendet:" not in summary
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == snapshot
 
     # An explicit export keeps both source pages and excludes the derived PNGs.
@@ -278,7 +284,9 @@ def test_folder_rerun(run, directory, source):
 
     # The folder filter is bypassed for an explicitly selected derived image.
     explicit = directory / "reexport.png"
-    run(first, "-o", explicit)
+    profile = run(first, "-o", explicit, "--profile", "--clean-paper")
+    assert f"Profil: {first}" in profile
+    assert "Papierbereinigung uebersprungen: 1-Bit-Schnellpfad" in profile
     with Image.open(first) as original, Image.open(explicit) as output:
         assert np.array_equal(np.array(original), np.array(output))
 
@@ -294,9 +302,21 @@ def test_folder_resume(run, directory):
     assert [p.name for p in outputs] == ["pages_p001_sa.png", "pages_p002_sa.png", "pages_p003_sa.png"]
     snapshot = {p.name: p.read_bytes() for p in outputs}
     outputs[1].unlink()
-    run(folder)
+    profile = run(folder, "--profile")
+    size = outputs[1].stat().st_size / 1024
+    assert f"1 Seite neu geschrieben ({size:.2f} KiB) | 2 Seiten wiederverwendet" in profile
+    assert f"Wiederverwendet: {tiff} | TIFF-Seite 1 | passende Ausgabe bereits vorhanden" in profile
+    assert f"Wiederverwendet: {tiff} | TIFF-Seite 3 | passende Ausgabe bereits vorhanden" in profile
+    assert f"Als Eingabe uebersprungen: {outputs[0]} | eigene PNG-Ausgabe" in profile
+    assert f"Profil TIFF: {tiff} | Lesen/Seitenverzeichnis" in profile
+    assert f"Profil: {tiff} | TIFF-Seite 2 von 3" in profile
+    for stage in ("Laden/Dekodieren", "Entzerren", "Skalierung/Layout", "Binaerpruefung",
+                  "Tonwerte", "RLSA", "Dithering", "Kodieren/Schreiben"):
+        assert f"{stage} " in profile
     assert {p.name: p.read_bytes() for p in folder.glob("*.png")} == snapshot
-    run(folder)
+    profile = run(folder, "--profile")
+    assert "0 Seiten neu geschrieben (0.00 KiB) | 3 Seiten wiederverwendet" in profile
+    assert f"Wiederverwendet: {tiff} | 3 Seiten | passende Ausgabe bereits vorhanden" in profile
     assert {p.name: p.read_bytes() for p in folder.glob("*.png")} == snapshot
 
 
@@ -355,7 +375,9 @@ def test_folder_release_and_interruption(executable, run, directory, source):
     # as a source and doesn't count as a finished page.
     truncated = second.read_bytes()[:-12]
     second.write_bytes(truncated)
-    run(folder)
+    profile = run(folder, "--profile")
+    assert f"Als Eingabe uebersprungen: {second} | unvollstaendige eigene PNG-Ausgabe" in profile
+    assert "0 Seiten wiederverwendet" in profile
     third = scan.with_stem("scan_sa_02")
     with Image.open(third) as output:
         assert output.info["smart-dither"] == key
@@ -374,7 +396,8 @@ def test_legacy_folder_output(run, directory, source):
     run(scan)
     old = folder / "legacy_sa.png"
     update_png_text(old, {b"Software": None, b"smart-dither": None})
-    run(folder)
+    profile = run(folder, "--profile")
+    assert f"Als Eingabe uebersprungen: {old} | aeltere Smart-Dither-Ausgabe" in profile
     assert sorted(p.name for p in folder.glob("*.png")) == [
         "legacy.png", "legacy_sa.png", "legacy_sa_01.png",
     ]
@@ -415,7 +438,7 @@ def main():
     library = ctypes.CDLL(str(Path(sys.argv[2]).resolve()))
 
     def run(*args):
-        subprocess.run([executable, *args], check=True)
+        return subprocess.check_output([executable, *args], text=True)
 
     y, x = np.indices((513, 319))
     source = (58 + ((7 * x + 3 * y) % 521) * 147 // 521).astype(np.uint8)

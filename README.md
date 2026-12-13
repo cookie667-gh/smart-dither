@@ -51,6 +51,8 @@ Older automatic 1-bit PNG exports with the known PNG layout and a matching sourc
 
 When passing several input filenames, use `-o` to identify the destination. A missing input then fails the run before any pages are written.
 
+Every successful run reports the total elapsed time, the number of pages written and reused, and the size of the newly written output in KiB. Use `--profile` for the filenames and reasons behind reuse or skips, stage timings per page, and the encoding and writing time for the output. Page timings can overlap when pages run in parallel.
+
 ### CLI Options
 
 | Option | Description |
@@ -66,7 +68,7 @@ When passing several input filenames, use `-o` to identify the destination. A mi
 | `--no-fit` | Disable automatic A4 fitting for PDF output |
 | `--dpi <N>` | Override input DPI (e.g. `--dpi 300`) |
 | `--fast` / `--lossy-safe` | JBIG2 encoder profiles (`flags=16` Fast / `flags=6` Xerox-safe) |
-| `--profile` | Print per-stage timing breakdown |
+| `--profile` | Report reuse and skip reasons, and timings for individual processing stages |
 | `--version` / `-h, --help` | Print version or help message |
 
 ---

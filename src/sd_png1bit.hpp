@@ -136,7 +136,7 @@ inline bool write_png_1bit(
     const std::filesystem::path& out_path,
     const uint8_t* packed_1bit,
     int width, int height,
-    float dpi_x, float dpi_y, std::string_view output_tag
+    float dpi_x, float dpi_y, std::string_view output_tag, size_t& out_bytes
 ) {
     const int row_bytes = (width + 7) >> 3;
     std::vector<uint8_t> raw(static_cast<size_t>(height) * static_cast<size_t>(row_bytes + 1));
@@ -184,7 +184,9 @@ inline bool write_png_1bit(
     append_png_chunk(png, "IDAT", zbuf.data(), static_cast<uint32_t>(zbuf.size()));
     append_png_chunk(png, "IEND", nullptr, 0);
 
-    return write_new_file(out_path, png.data(), png.size());
+    if (!write_new_file(out_path, png.data(), png.size())) return false;
+    out_bytes = png.size();
+    return true;
 }
 
 } // namespace sd

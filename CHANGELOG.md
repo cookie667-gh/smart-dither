@@ -1,3 +1,8 @@
+## [Unreleased]
+
+### Changed
+- Report elapsed time, new output size, and new and reused page counts after successful CLI runs. With `--profile`, show filenames, skip and reuse reasons and separate timings for dithering and paper cleanup.
+
 ## [0.8.4] - 2026-12-13
 
 ### Fixed
