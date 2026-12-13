@@ -43,7 +43,9 @@ smart-dither photo_page.png out_hq.png --hq
 
 ### Repeating a folder run
 
-A folder scan skips PNG exports marked by smart-dither. For automatic per-page PNG output it also reuses completed pages when the source file's size and modification time and the rendering settings match. If an earlier run stopped partway through a TIFF, the next run produces the missing pages. A run with an explicit output destination uses the full set of source pages.
+A folder scan skips PNG exports marked by smart-dither, including incomplete files whose marker can still be read. For automatic per-page PNG output it reuses completed pages when the source file's name, size and modification time, the rendering settings and the renderer revision match. If an earlier run stopped partway through a TIFF, the next run produces the missing pages. A run with an explicit output destination uses the full set of source pages.
+
+New PNG exports store the CMake project release in the PNG `Software` field. The release identifies the program version used to create the file. The renderer revision controls reuse and changes when new rendering behavior makes previous outputs incompatible. A newer release with the same renderer revision can reuse matching exports. When a new export is needed and the preferred name is occupied, the program writes a numbered copy.
 
 Older automatic 1-bit PNG exports with the known PNG layout and a matching source name are also excluded as inputs. Running the folder once creates a new, marked export for reuse. Files passed directly as arguments can always be converted, including existing 1-bit images and smart-dither exports.
 

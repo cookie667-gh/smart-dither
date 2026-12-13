@@ -6,6 +6,7 @@
 - Read TIFF FillOrder 2 and reject incomplete TIFF strips instead of padding damaged pages.
 - Import physical resolution from JPEG EXIF and BMP headers, with PNG EXIF as a fallback for pHYs.
 - Prevent folder reruns from reprocessing generated PNGs and reuse completed pages from unchanged sources.
+- Keep interrupted PNG exports out of folder inputs and protect existing output paths from being overwritten.
 - Fail batches with missing input files or unmatched wildcard patterns before writing any pages.
 - Apply the A4 fallback for placeholder DPI only when both axes indicate the same placeholder.
 
@@ -14,6 +15,7 @@
 - Speed up the paper cleanup and HQ filters with equivalent output.
 - Count full-resolution text tones by RLSA mask cell with equivalent masks.
 - Calculate tone percentiles from the full grayscale histogram to avoid aliasing with periodic print screens.
+- Record the producing release in PNG metadata independently of the renderer revision used for reuse.
 
 ### Removed
 - Retire the legacy `--clean-borders` and `--clean-shadows` options. Corroborated marks can be treated with `--clean-paper`.

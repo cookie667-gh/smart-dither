@@ -9,6 +9,7 @@
 #include "sd_png1bit.hpp"
 #include "sd_jbig2_dyn.hpp"
 #include "sd_tiff.hpp"
+#include "sd_write_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -95,18 +96,25 @@ static bool natural_less(const fs::path& pa, const fs::path& pb) {
     return a.size() < b.size();
 }
 
-static fs::path next_available_path(const fs::path& p) {
-    if (!fs::exists(p)) return p;
-    fs::path dir = p.parent_path();
-    std::string stem = p.stem().string();
-    std::string ext = p.extension().string();
-    for (int i = 1; i < 10000; ++i) {
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "_%02d", i);
-        fs::path cand = dir / (stem + buf + ext);
-        if (!fs::exists(cand)) return cand;
+static fs::path next_available_path(const fs::path& path) {
+    std::error_code ec;
+    for (int i = 0; i < 10000; ++i) {
+        fs::path candidate = path;
+        if (i > 0) {
+            char suffix[16];
+            std::snprintf(suffix, sizeof(suffix), "_%02d", i);
+            auto filename = path.stem();
+            filename += suffix;
+            filename += path.extension();
+            candidate = path.parent_path() / filename;
+        }
+        // Treat every existing entry, including a dangling symlink, as occupied.
+        const auto status = fs::symlink_status(candidate, ec);
+        if (status.type() == fs::file_type::not_found) return candidate;
+        if (ec) break;
     }
-    return p;
+    std::cerr << "Kein freier Ausgabepfad: " << path.string() << "\n";
+    return {};
 }
 
 struct CompletedPages {
@@ -191,9 +199,9 @@ static void select_directory_inputs(const std::vector<fs::path>& files, const st
         const auto info = to_lower(file.extension().string()) == ".png"
             ? sd::inspect_png_output(file) : sd::PngOutputInfo{};
         if (info.tag) {
-            if (!settings.empty()) record_completed_page(completed, *info.tag);
+            if (info.complete && !settings.empty()) record_completed_page(completed, *info.tag);
             ++skipped;
-        } else if (info.legacy && has_legacy_source(file, stems, tiff_stems)) {
+        } else if (info.legacy && info.complete && has_legacy_source(file, stems, tiff_stems)) {
             ++skipped;
         } else {
             sources.push_back(file);
@@ -299,7 +307,8 @@ static std::string png_processing_settings(const Options& opt) {
     };
     // Version the rendering key so past output can be distinguished if the
     // renderer changes in a way that affects PNG pixels.
-    std::string settings = "1";
+    constexpr int renderer_version = 1;
+    std::string settings = std::to_string(renderer_version);
     for (const auto value : values) settings += ':' + std::to_string(value);
     return settings;
 }
@@ -502,7 +511,7 @@ static PageResult process_image(const fs::path& path, const Options& opt, int th
 
 static void print_help() {
     std::cout <<
-        "smart-dither v0.8.3 (Standalone C++20 Zero-Dependency CLI)\n"
+        "smart-dither v" SMARTDITHER_VERSION " (Standalone C++20 Zero-Dependency CLI)\n"
         "Usage: smart-dither <input(s)|folder> [output.(png|jb2|pdf)] [options]\n\n"
         "Inputs: PNG, JPEG, BMP, Single- & Multi-Page TIFF (Raw/PackBits/LZW/Deflate), or folders.\n"
         "Default: Structure-Aware (Sign-Lap-SF4); --fit-a4 is automatic for PDF output.\n\n"
@@ -542,7 +551,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_help(); return 0; }
-        else if (a == "--version") { std::cout << "smart-dither 0.8.3 (C++20 /MT)\n"; return 0; }
+        else if (a == "--version") { std::cout << "smart-dither " SMARTDITHER_VERSION " (C++20 /MT)\n"; return 0; }
         else if (a == "--sa") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; }
         else if (a == "--hq") { opt.mode = SD_METHOD_STRUCTURE_AWARE; opt.method_name = "structure_aware"; opt.hq_dbs = true; }
         else if (a == "--fs") { opt.mode = SD_METHOD_FS; opt.method_name = "floyd_steinberg"; opt.hq_dbs = false; }
@@ -717,7 +726,8 @@ int main(int argc, char** argv) {
                          static_cast<double>(results[i].dpi_x),
                          static_cast<double>(results[i].dpi_y) };
         }
-        fs::path abs_out = next_available_path(fs::absolute(output_arg));
+        const fs::path abs_out = next_available_path(fs::absolute(output_arg));
+        if (abs_out.empty()) return 1;
         size_t out_sz = 0;
         if (out_ext == ".pdf") {
             if (!jb2.encode_pdf || !jb2.free_pdf_output) {
@@ -736,15 +746,9 @@ int main(int argc, char** argv) {
                 if (out_buf) jb2.free_buffer(out_buf);
                 std::cerr << "Multi-Page JBIG2 Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1;
             }
-            std::ofstream ofs(abs_out, std::ios::binary);
-            if (!ofs) {
-                jb2.free_buffer(out_buf);
-                std::cerr << "JBIG2-Speicherfehler: " << abs_out.string() << "\n"; return 1;
-            }
-            ofs.write(reinterpret_cast<const char*>(out_buf), static_cast<std::streamsize>(out_sz));
-            ofs.close();
+            const bool saved = sd::write_new_file(abs_out, out_buf, out_sz);
             jb2.free_buffer(out_buf);
-            if (ofs.fail()) {
+            if (!saved) {
                 std::cerr << "JBIG2-Speicherfehler: " << abs_out.string() << "\n"; return 1;
             }
         }
@@ -783,6 +787,7 @@ int main(int argc, char** argv) {
                 (tasks[i].source->path.stem().string() + page_sfx + (opt.mode == SD_METHOD_STRUCTURE_AWARE ? "_sa" : "_dither") + ".png");
         }
         target = next_available_path(fs::absolute(target));
+        if (target.empty()) return 1;
         std::string ext = to_lower(target.extension().string());
 
         auto t_sv0 = Clock::now();
@@ -822,15 +827,9 @@ int main(int argc, char** argv) {
                     if (out_buf) jb2.free_buffer(out_buf);
                     std::cerr << "JBIG2 Encoding fehlgeschlagen (rc=" << rc << ").\n"; return 1;
                 }
-                std::ofstream ofs(target, std::ios::binary);
-                if (!ofs) {
-                    jb2.free_buffer(out_buf);
-                    std::cerr << "JBIG2-Speicherfehler: " << target.string() << "\n"; return 1;
-                }
-                ofs.write(reinterpret_cast<const char*>(out_buf), static_cast<std::streamsize>(out_sz));
-                ofs.close();
+                const bool saved = sd::write_new_file(target, out_buf, out_sz);
                 jb2.free_buffer(out_buf);
-                if (ofs.fail()) {
+                if (!saved) {
                     std::cerr << "JBIG2-Speicherfehler: " << target.string() << "\n"; return 1;
                 }
             }

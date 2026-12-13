@@ -28,6 +28,7 @@ add_executable(smart-dither
     src/sd_image_io.cpp
 )
 target_include_directories(smart-dither PRIVATE include third_party)
+target_compile_definitions(smart-dither PRIVATE SMARTDITHER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(smart-dither PRIVATE smartdither_core_static)
 
 foreach(tgt smartdither_core_static smartdither_core smart-dither)

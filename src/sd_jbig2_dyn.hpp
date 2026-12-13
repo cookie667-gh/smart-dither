@@ -5,9 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
+
+#include "sd_write_file.hpp"
 
 #ifdef _WIN32
   #ifndef NOMINMAX
@@ -252,12 +253,9 @@ inline bool write_jbig2_pdf(
     buf.append("trailer\n<< /Size " + std::to_string(total_objs + 1) + " /Root 1 0 R >>\nstartxref\n" +
                std::to_string(xref_pos) + "\n%%EOF\n");
 
-    std::ofstream ofs(out_path, std::ios::binary);
-    if (!ofs) return false;
-    ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-    ofs.close();
+    if (!write_new_file(out_path, buf.data(), buf.size())) return false;
     if (out_bytes) *out_bytes = buf.size();
-    return !ofs.fail();
+    return true;
 }
 
 } // namespace sd

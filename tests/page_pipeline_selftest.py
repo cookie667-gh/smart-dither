@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zlib
 
 import numpy as np
 from PIL import Image, ImageOps, TiffImagePlugin
@@ -299,6 +300,72 @@ def test_folder_resume(run, directory):
     assert {p.name: p.read_bytes() for p in folder.glob("*.png")} == snapshot
 
 
+def update_png_text(path, updates):
+    data = path.read_bytes()
+    chunks = [data[:8]]
+    offset = 8
+    while offset < len(data):
+        end = offset + 12 + int.from_bytes(data[offset:offset + 4], "big")
+        chunk_type = data[offset + 4:offset + 8]
+        key, _, _ = data[offset + 8:end - 4].partition(b"\0")
+        if chunk_type == b"tEXt" and key in updates:
+            value = updates[key]
+            if value is not None:
+                payload = key + b"\0" + value
+                body = chunk_type + payload
+                chunks.append(len(payload).to_bytes(4, "big") + body +
+                              zlib.crc32(body).to_bytes(4, "big"))
+        else:
+            chunks.append(data[offset:end])
+        offset = end
+    path.write_bytes(b"".join(chunks))
+
+
+def test_folder_release_and_interruption(executable, run, directory, source):
+    folder = directory / "release-rerun"
+    folder.mkdir()
+    scan = folder / "scan.png"
+    Image.fromarray(source).save(scan, dpi=(300, 300))
+    run(folder)
+    first = scan.with_stem("scan_sa")
+    reported = subprocess.check_output([executable, "--version"], text=True).split()[1]
+    with Image.open(first) as output:
+        assert output.info["Software"] == f"smart-dither {reported}"
+        key = output.info["smart-dither"]
+
+    # A release-label change with matching rendering settings still reuses the output.
+    update_png_text(first, {b"Software": b"smart-dither 0.0.0"})
+    original_release = first.read_bytes()
+    run(folder)
+    assert sorted(p.name for p in folder.glob("*.png")) == ["scan.png", "scan_sa.png"]
+    assert first.read_bytes() == original_release
+
+    # An incompatible renderer forces a new export alongside the original.
+    incompatible = b"0:" + key.split(":", 1)[1].encode("ascii")
+    update_png_text(first, {b"smart-dither": incompatible})
+    original_renderer = first.read_bytes()
+    run(folder)
+    second = scan.with_stem("scan_sa_01")
+    with Image.open(second) as output:
+        assert output.info["smart-dither"] == key
+        assert output.info["Software"] == f"smart-dither {reported}"
+    assert first.read_bytes() == original_renderer
+
+    # Preserve the marker but remove IEND. The incomplete output is skipped
+    # as a source and doesn't count as a finished page.
+    truncated = second.read_bytes()[:-12]
+    second.write_bytes(truncated)
+    run(folder)
+    third = scan.with_stem("scan_sa_02")
+    with Image.open(third) as output:
+        assert output.info["smart-dither"] == key
+        output.load()
+    assert first.read_bytes() == original_renderer
+    assert second.read_bytes() == truncated
+    run(folder)
+    assert len(list(folder.glob("*.png"))) == 4
+
+
 def test_legacy_folder_output(run, directory, source):
     folder = directory / "legacy"
     folder.mkdir()
@@ -306,15 +373,7 @@ def test_legacy_folder_output(run, directory, source):
     Image.fromarray(source).save(scan, dpi=(300, 300))
     run(scan)
     old = folder / "legacy_sa.png"
-    data = old.read_bytes()
-    offset = 8
-    while offset < len(data):
-        end = offset + 12 + int.from_bytes(data[offset:offset + 4], "big")
-        if data[offset + 4:offset + 8] == b"tEXt":
-            data = data[:offset] + data[end:]
-            old.write_bytes(data)
-            break
-        offset = end
+    update_png_text(old, {b"Software": None, b"smart-dither": None})
     run(folder)
     assert sorted(p.name for p in folder.glob("*.png")) == [
         "legacy.png", "legacy_sa.png", "legacy_sa_01.png",
@@ -372,6 +431,7 @@ def main():
         test_paper_cleanup(run, directory)
         test_folder_rerun(run, directory, source)
         test_folder_resume(run, directory)
+        test_folder_release_and_interruption(executable, run, directory, source)
         test_legacy_folder_output(run, directory, source)
         test_missing_inputs(executable, directory)
         test_a4_density(run, directory)
