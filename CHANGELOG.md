@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.8.4] - 2026-12-13
 
 ### Fixed
 - Keep dithering and HQ refinement identical across single-page and batch runs, independent of the worker count.
