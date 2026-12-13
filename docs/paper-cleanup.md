@@ -8,7 +8,7 @@ The detector is calibrated for 300 dpi (within 2 dpi on both axes). Already-bina
 
 - **Roller marks** need corroborating repeats and adjacent bright paper. The detector aligns their grayscale patches and protects coherent strokes extending from nearby paper into a mark. It scans both axes, including the page interior.
 - **Small toner spots** must form a recurring group near a separately corroborated roller mark. Copied motifs and unsupported isolated dots are kept.
-- **Standalone shadows, holes, staples, folds and larger stains** remain in the output when their tone, position or shape cannot establish that they are artifacts. The legacy `--clean-borders` and `--clean-shadows` options are separate preprocessing passes. Use `--clean-paper` alone for the protection described here.
+- **Standalone shadows, holes, staples, folds and larger stains** remain in the output when their tone, position or shape cannot establish that they are artifacts.
 
 ## Text and halftone mask comparison
 

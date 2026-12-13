@@ -1,9 +1,7 @@
 # smart-dither
 
-> [!NOTE]
-> [![Latest Release](https://img.shields.io/github/v/release/cookie667-gh/smart-dither?label=Latest%20Release)](https://github.com/cookie667-gh/smart-dither/releases/latest) — Single-TU stb I/O encapsulation (sd_image_io), structure-aware 1-bit dithering & JBIG2/PDF export.
-
-![Version](https://img.shields.io/badge/version-v0.8.3-blue)
+[![Latest release](https://img.shields.io/github/v/release/cookie667-gh/smart-dither?label=Release)](https://github.com/cookie667-gh/smart-dither/releases/latest)
+[![Build](https://github.com/cookie667-gh/smart-dither/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/cookie667-gh/smart-dither/actions/workflows/ci.yml)
 
 **High-performance, structure-aware 1-bit document dithering and JBIG2/PDF pipeline in C++20.**
 
@@ -11,7 +9,7 @@
 
 ---
 
-## Key Features (v0.8.3)
+## Key Features
 
 | Feature | Details |
 |---|---|
@@ -21,7 +19,8 @@
 | **1-Bit Fast-Path** | Automatically detects pre-binarized scans and bypasses RLSA/dithering (0-bit diff, ~10× speedup) |
 | **Broad Input Support** | PNG, JPEG, BMP, **Single- & Multi-Page TIFF** (Raw, PackBits, LZW, Deflate), and **direct folder input** with natural sorting |
 | **Direct Export Formats** | True 1-bit PNG (with `pHYs` DPI), Single/Multi-Page `.jb2`, and Multi-Page `.pdf` (via optional `jbig2_wic.dll` / `libjbig2.so` from [jbig2-tools](https://github.com/cookie667-gh/jbig2-tools)) |
-| **Document Preprocessing** | `--deskew` (+-5 deg straightening) and `--clean-borders` (removes scan borders, hole punches, and corner staples) |
+| **Deskew** | Straighten pages with `--deskew` (up to 5°) |
+| **Paper Cleanup** | `--clean-paper` removes corroborated printer marks and toner groups on 300 dpi scans after dithering while protecting document detail. [Algorithm and limits](docs/paper-cleanup.md) |
 | **Automatic A4 PDF Fitting** | Automatically enabled for `.pdf` output (`--no-fit` to disable): centers pages <= A4 at native DPI with white borders; downscales oversized pages in 8-bit Catmull-Rom prior to dithering |
 
 ---
@@ -48,7 +47,6 @@ smart-dither photo_page.png out_hq.png --hq
 |---|---|
 | `-o, --output <path>` | Explicit output file path (`.png`, `.jb2`, `.pdf`) |
 | `--deskew` | Straighten pages (+-5 deg, projection variance + confidence check) |
-| `--clean-borders` | Clean borders, hole punches and staples (whiteout outside content box) |
 | `--clean-paper` | Experimental, content-protected cleanup of corroborated printer marks and toner groups at 300 dpi |
 | `--hq` | High-quality 2-pass Constrained DBS refinement |
 | `--fs` | Classic Floyd-Steinberg dithering |
@@ -60,16 +58,6 @@ smart-dither photo_page.png out_hq.png --hq
 | `--fast` / `--lossy-safe` | JBIG2 encoder profiles (`flags=16` Fast / `flags=6` Xerox-safe) |
 | `--profile` | Print per-stage timing breakdown |
 | `--version` / `-h, --help` | Print version or help message |
-
----
-
-## Paper Cleanup
-
-```bash
-smart-dither scan.png cleaned.png --clean-paper
-```
-
-The optional C++ pass analyzes the 8-bit scan and whitens approved pixels in the final 1-bit page before export. It is calibrated for grayscale pages around 300 dpi and preserves uncertain marks. [Algorithm, limits and mask comparison](docs/paper-cleanup.md)
 
 ---
 
@@ -104,8 +92,3 @@ cmake --build build -j
 ## License
 
 BSD 3-Clause License — see `LICENSE` for details.
-
-## Zurückgestellte Experimente
-
-- **Eigener 8-Bit-Resize/Resample:** Der Versuchs-Code liegt in Test/test_resampler_ab.cpp. Er implementiert einen zeilenweisen Catmull-Rom-Resampler für ein 1-Kanal-8-Bit-Bild mit Float-Zwischenpuffer. Im damaligen Vergleich waren die Pixelwerte identisch zum Produktivpfad (MAE 0, MaxDiff 0), die eigene Implementierung war aber deutlich langsamer als die eingebundene stb_image_resize2-Bibliothek (sd::resize_gray8_catmullrom in src/sd_image_io.cpp). Für spätere Performance-Prüfungen aufbewahrt; derzeit kein Ersatzkandidat ohne wesentliche Optimierung.
-- **--clean-shadows:** Experimentelle Schattenkorrektur, derzeit defekt beziehungsweise ohne nachweisbaren Effekt auf der Testseite. Code in src/sd_preprocess.hpp und CLI-Schalter in src/smartdither_cli.cpp; für spätere Fehleranalyse vorgemerkt, nicht als verlässliche Korrektur betrachten.
