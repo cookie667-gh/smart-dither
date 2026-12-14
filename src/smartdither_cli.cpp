@@ -347,7 +347,7 @@ static std::string png_processing_settings(const Options& opt) {
     constexpr int renderer_version = 1;
     std::string settings = std::to_string(renderer_version);
     for (const auto value : values) settings += ':' + std::to_string(value);
-    if (opt.clean_paper) settings += ":paper1";
+    if (opt.clean_paper) settings += ":paper2";
     return settings;
 }
 

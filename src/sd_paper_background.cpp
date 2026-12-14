@@ -34,8 +34,6 @@ struct Side {
 
 struct PaperTile {
     int mean = -1;
-    int low = 0;
-    int high = 255;
 };
 
 bool coherent_step(const uint8_t* current, const uint8_t* neighbor, std::ptrdiff_t stride,
@@ -77,82 +75,147 @@ PaperTile read_tile(std::span<const uint8_t> gray, int width, int height, int st
     }
     if (high - low > 9) return {};
     const int area = (right - left) * (bottom - top);
-    return {(sum + area / 2) / area, low, high};
+    return {(sum + area / 2) / area};
 }
 
-int paper_tone(const std::vector<PaperTile>& tiles, const Side& side, int depth,
-               std::vector<int>& samples) {
-    // Once the first three strips established a broad shadow, matching paper
-    // at both ends can carry the estimate past text in the middle.
-    if (depth >= 3) {
-        const int first = tiles[side.index(depth, 0)].mean;
-        const int last = tiles[side.index(depth, side.length() - 1)].mean;
-        if (first >= 0 && last >= 0 && std::abs(first - last) <= 2)
-            return (first + last + 1) / 2;
-    }
-    samples.clear();
-    for (int along = 0; along < side.length(); ++along) {
-        const auto& tile = tiles[side.index(depth, along)];
-        if (tile.mean >= 0) samples.push_back(tile.mean);
-    }
-    if (samples.size() * 2 < static_cast<std::size_t>(side.length())) return -1;
+struct Gradient {
+    int first, last;
 
-    const auto middle = samples.begin() + samples.size() / 2;
-    std::nth_element(samples.begin(), middle, samples.end());
-    const int tone = *middle;
+    int tone(int along, int length) const {
+        return (first * (length - 1 - along) + last * along + (length - 1) / 2) / (length - 1);
+    }
+    int darkest() const { return std::min(first, last); }
+};
+
+bool supported(const std::vector<PaperTile>& tiles, const Side& side, int depth, Gradient gradient) {
     std::array<int, 4> count{}, matching{};
     for (int along = 0; along < side.length(); ++along) {
         const auto band = static_cast<std::size_t>(along) * count.size() / side.length();
         ++count[band];
-        matching[band] += std::abs(tiles[side.index(depth, along)].mean - tone) <= 3;
+        const int expected = gradient.tone(along, side.length());
+        matching[band] += std::abs(tiles[side.index(depth, along)].mean - expected) <= 3;
     }
     int supported_bands = 0;
     for (std::size_t band = 0; band < count.size(); ++band)
         supported_bands += matching[band] * 2 >= count[band];
-    return supported_bands >= 3 ? tone : -1;
+    return supported_bands >= 3;
 }
 
-std::vector<int> illumination_profile(const std::vector<PaperTile>& tiles, const Side& side) {
-    if (side.length() < 12 || side.depth() < 8) return {};
-
-    std::vector<int> profile, samples;
-    samples.reserve(side.length());
+// Require paper at both ends of each strip and across three bands on the
+// shaded side. A broad ramp can then pass through text in the middle.
+int shading_depth(const std::vector<PaperTile>& tiles, const Side& side) {
+    if (side.length() < 12 || side.depth() < 8) return 0;
+    Gradient previous{};
     int rising_steps = 0, bright_rows = 0;
     for (int depth = 0; depth < side.depth(); ++depth) {
-        const int tone = paper_tone(tiles, side, depth, samples);
-        if (tone < 0) return {};
-        // A shaded side must reach both corners in the first two strips.
-        // This rejects inset artwork even when it fills most of the edge.
-        if (depth < 2 && (std::abs(tiles[side.index(depth, 0)].mean - tone) > 3 ||
-                          std::abs(tiles[side.index(depth, side.length() - 1)].mean - tone) > 3))
-            return {};
-        if (profile.empty()) {
-            if (tone > 237) return {};
+        const Gradient tone{tiles[side.index(depth, 0)].mean,
+                            tiles[side.index(depth, side.length() - 1)].mean};
+        if (tone.darkest() < 0) return 0;
+        if (!depth) {
+            if (std::max(tone.first, tone.last) > 237) return 0;
         } else {
-            const int step = tone - profile.back();
-            if (step < -1 || step > 5) return {};
-            rising_steps += step > 0;
+            const int a = tone.first - previous.first;
+            const int b = tone.last - previous.last;
+            if (std::min(a, b) < -1 || std::max(a, b) > 5) return 0;
+            rising_steps += tone.darkest() > previous.darkest();
         }
-        profile.push_back(tone);
-        bright_rows = tone >= 247 ? bright_rows + 1 : 0;
-        if (bright_rows == 3 && rising_steps >= 4) return profile;
+        if (depth < 3 && !supported(tiles, side, depth, tone)) return 0;
+        previous = tone;
+        bright_rows = tone.darkest() >= 247 ? bright_rows + 1 : 0;
+        if (bright_rows == 3 && rising_steps >= 4) return depth;
     }
-    return {};
+    return 0;
 }
 
-bool smooth_neighborhood(const std::vector<PaperTile>& tiles, const Side& side,
-                         const std::vector<int>& profile, int depth, int along) {
-    // A tile and its neighbors must agree with the overall shading. A local
-    // stroke or a patch of a different tone leaves a guard band around it.
-    for (int d = std::max(0, depth - 1); d <= depth + 1; ++d) {
-        for (int a = std::max(0, along - 1); a <= std::min(side.length() - 1, along + 1); ++a) {
-            const auto& tile = tiles[side.index(d, a)];
-            if (std::abs(tile.mean - profile[d]) > 2 ||
-                tile.low < profile[d] - 4 || tile.high > profile[d] + 4)
-                return false;
+struct Scanline {
+    int first, last, low, high;
+};
+
+// Reconstruct the unprinted tone from two independent margins. For a
+// transverse gradient, interpolate between them within quantization error.
+// Only accept grain when it is visible in both margins along the shadow.
+bool mark_shading(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint8_t flag,
+                  const Side& page, const std::vector<PaperTile>& tiles, const Side& grid) {
+    const int depth = shading_depth(tiles, grid);
+    if (!depth) return false;
+    const int limit = depth * tile_size;
+    const int length = page.length();
+    const int slope = gray[page.index(0, length - 1)] - gray[page.index(0, 0)];
+    std::vector<Scanline> reference;
+    reference.reserve(limit);
+    bool smooth = true, narrow = true;
+    int noisy = 0;
+    for (int d = 0; d < limit; ++d) {
+        const int first = gray[page.index(d, 0)], last = gray[page.index(d, length - 1)];
+        int low_a = first, high_a = first, low_b = last, high_b = last;
+        for (int a = 1; a < tile_size; ++a) {
+            const int v = gray[page.index(d, a)], u = gray[page.index(d, length - 1 - a)];
+            low_a = std::min(low_a, v);
+            high_a = std::max(high_a, v);
+            low_b = std::min(low_b, u);
+            high_b = std::max(high_b, u);
+        }
+        if (d && (first < reference.back().first || first > reference.back().first + 1 ||
+                  last < reference.back().last || last > reference.back().last + 1)) smooth = false;
+        if (slope == 0 ? std::abs(first - last) > 1 : (last - first) * slope < 0) smooth = false;
+        const int low = std::min(low_a, low_b), high = std::max(high_a, high_b);
+        noisy += high_a > low_a && high_b > low_b;
+        narrow &= high - low <= 2;
+        reference.push_back({first, last, low, high});
+    }
+    if (!smooth && (!narrow || noisy * 4 < limit * 3)) return false;
+
+    // Exact agreement allows a smaller guard between lines of text. Under
+    // tilt or grain keep the full tile as a buffer around any mismatch.
+    const bool exact = smooth && slope == 0;
+    const int guard = exact ? 2 : tile_size;
+    const int rows = (length + guard - 1) / guard;
+    const int cols = limit / guard;
+    std::vector<uint8_t> valid(static_cast<std::size_t>(rows) * cols, 1);
+    for (int d = 0; d < limit; ++d) {
+        const auto [first, last, low, high] = reference[d];
+        const int strip = page.far ? grid.depth() - 1 - (page.depth() - 1 - d) / tile_size : d / tile_size;
+        for (int a = 0; a < length; ++a) {
+            const int value = gray[page.index(d, a)];
+            bool matches;
+            if (!smooth) {
+                matches = value >= low && value <= high && tiles[grid.index(strip, a / tile_size)].mean >= 0;
+            } else if (!slope) {
+                // Allow a one-level rounding difference in the buffer only.
+                // The pixel we actually clear must match the brighter end.
+                matches = value >= std::min(first, last) && value <= std::max(first, last);
+            } else {
+                const auto residual = (value - first) * static_cast<int64_t>(length - 1)
+                                    - (last - first) * static_cast<int64_t>(a);
+                matches = std::abs(residual) < length - 1 &&
+                          (!a || (value - gray[page.index(d, a - 1)]) * slope >= 0) &&
+                          (!d || value >= gray[page.index(d - 1, a)]);
+            }
+            if (!matches) valid[(a / guard) * cols + d / guard] = 0;
         }
     }
-    return true;
+
+    bool found = false;
+    for (int x = 0; x + 1 < cols; ++x) {
+        for (int y = 0; y < rows; ++y) {
+            bool clear = true;
+            for (int i = std::max(y - 1, 0); i <= std::min(y + 1, rows - 1); ++i)
+                for (int j = std::max(x - 1, 0); j <= x + 1; ++j)
+                    clear &= valid[i * cols + j] != 0;
+            if (!clear) continue;
+            for (int d = x * guard; d < (x + 1) * guard; ++d) {
+                for (int a = y * guard; a < std::min((y + 1) * guard, length); ++a) {
+                    const auto pos = page.index(d, a);
+                    if (exact && gray[pos] != std::max(reference[d].first, reference[d].last)) continue;
+                    if (gray[pos] < 247) {
+                        marks[pos] |= flag;
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    return found;
 }
 
 struct EdgeSample {
@@ -324,7 +387,9 @@ void mark_exterior(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint
     for (int along = 0; along < side.length(); ++along) {
         const auto sample = edge.samples[along];
         if (sample.inward < 0 || std::abs(sample.backing - edge.backing) > 10) continue;
-        for (int inward = 0; inward < std::min(edge.inward, sample.inward) - 2; ++inward)
+        // Include the allowed three-pixel drift in the safety margin. Ink
+        // touching the paper boundary can push an individual sample inward.
+        for (int inward = 0; inward < std::min(edge.inward - 5, sample.inward - 2); ++inward)
             marks[side.index(inward, along)] |= flag;
     }
     for (const auto& [begin, end] : notches) {
@@ -333,6 +398,53 @@ void mark_exterior(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint
                 const auto pos = side.index(inward, along);
                 if (std::abs(static_cast<int>(gray[pos]) - edge.backing) <= 14) marks[pos] |= flag;
             }
+        }
+    }
+}
+
+// A clipped corner exposes a single sloping edge from two directions. An
+// interior triangle and a cut printed frame alone must not establish a sheet.
+void mark_clipped_corner(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint8_t flag,
+                         const Side& horizontal, const Side& vertical,
+                         const PaperEdge& row, const PaperEdge& col) {
+    if (!same_backing_at_corner(gray, horizontal, vertical, row, col)) return;
+    const auto sample = [](const PaperEdge& edge, bool far, int along) {
+        const auto s = edge.samples[far ? edge.samples.size() - 1 - along : along];
+        return (s.deviations || std::abs(s.backing - edge.backing) > 10) ? -1 : s.inward;
+    };
+    const auto top = [&](int x) { return sample(row, vertical.far, x); };
+    const auto left = [&](int y) { return sample(col, horizontal.far, y); };
+    // Measure both local offsets just beyond the largest accepted cut. A
+    // tilted sheet can be a few pixels away from the median at the corner.
+    const int x0 = left(row.inward + max_notch_depth + 8);
+    const int y0 = top(col.inward + max_notch_depth + 8);
+    if (std::abs(x0 - col.inward) > 5 || std::abs(y0 - row.inward) > 5) return;
+    const auto extent = [](const auto& boundary, int start, int baseline) {
+        for (int i = 3; i <= max_notch_depth; ++i) {
+            const int v = boundary(start + i);
+            if (v < 0) return 0;
+            if (v <= baseline + 1) return i;
+        }
+        return 0;
+    };
+    const int w = extent(top, x0, y0), h = extent(left, y0, x0);
+    if (std::min(w, h) < 20 || std::max(w, h) > 2 * std::min(w, h)) return;
+    const auto straight = [](const auto& boundary, int start, int baseline, int width, int height) {
+        for (int i = 3; i <= width + 5; ++i) {
+            const int expected = baseline + height * std::max(0, width - i) / width;
+            if (std::abs(boundary(start + i) - expected) > 4) return false;
+        }
+        return true;
+    };
+    if (!straight(top, x0, y0, w, h) || !straight(left, y0, x0, h, w)) return;
+
+    for (int y = y0; y < y0 + h; ++y) {
+        const int stop = std::min(x0 + w, left(y) - 2);
+        for (int x = x0; x < stop; ++x) {
+            if (y >= top(x) - 2) continue;
+            const auto pos = horizontal.index(y, vertical.far ? horizontal.length() - 1 - x : x);
+            if (gray[pos] == row.backing && gray[pos] == col.backing)
+                marks[pos] |= flag;
         }
     }
 }
@@ -374,6 +486,12 @@ bool mark_outside_page(std::span<const uint8_t> gray, int width, int height, int
     for (std::size_t i = 0; i < sides.size(); ++i) {
         if (confirmed[i]) mark_exterior(gray, marks, flag, sides[i], edges[i], notches[i]);
     }
+    for (std::size_t a = 0; a < 2; ++a) {
+        for (std::size_t b = 2; b < sides.size(); ++b) {
+            if (confirmed[a] && confirmed[b])
+                mark_clipped_corner(gray, marks, flag, sides[a], sides[b], edges[a], edges[b]);
+        }
+    }
     return true;
 }
 
@@ -394,23 +512,9 @@ bool mark_paper_background(std::span<const uint8_t> gray, int width, int height,
     bool found = false;
     for (const bool vertical : {false, true}) {
         for (const bool far : {false, true}) {
-            const Side side{cols, rows, cols, vertical, far};
-            const auto profile = illumination_profile(tiles, side);
-            for (int depth = 0; depth + 1 < static_cast<int>(profile.size()) && profile[depth] < 247; ++depth) {
-                for (int along = 0; along < side.length(); ++along) {
-                    if (!smooth_neighborhood(tiles, side, profile, depth, along)) continue;
-                    const auto tile = side.index(depth, along);
-                    const int top = static_cast<int>(tile / cols) * tile_size;
-                    const int left = static_cast<int>(tile % cols) * tile_size;
-                    const int bottom = top + std::min(tile_size, height - top);
-                    const int right = left + std::min(tile_size, width - left);
-                    for (int y = top; y < bottom; ++y) {
-                        auto* row = marks.data() + static_cast<std::size_t>(y) * stride;
-                        for (int x = left; x < right; ++x) row[x] |= flag;
-                    }
-                    found = true;
-                }
-            }
+            const Side grid{cols, rows, cols, vertical, far};
+            const Side page{width, height, stride, vertical, far};
+            found |= mark_shading(gray, marks, flag, page, tiles, grid);
         }
     }
     const bool found_outside = mark_outside_page(gray, width, height, stride, marks, flag);

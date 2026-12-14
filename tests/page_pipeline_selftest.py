@@ -299,6 +299,61 @@ def test_paper_shading(run, directory):
         assert not np.any(removed), name
 
 
+def test_shading_detail(run, directory):
+    # Non-divisible dimensions exercise partial tiles on reversed sides.
+    height, width = 963, 1201
+    y, x = np.indices((height, width))
+    ramp = np.maximum(0, 1 - x / 620)
+    for transverse in (0, 10):
+        shade = (36 - transverse * (1 - y / (height - 1))) * ramp
+        paper = np.rint(255 - shade).astype(np.uint8)
+        detail = ((x - 255) ** 2 + (y - 321) ** 2 < 43 ** 2) | (
+            (x >= 91) & (x < 241) & (y >= 555) & (y <= 569))
+        # One gray level of contrast. A tile mean alone can lose this.
+        paper[detail] -= 1
+        for turn in (0, 1, 2, 3):
+            pixels, target, keep = (np.rot90(a, turn) for a in (paper, (shade >= 8) & ~detail, detail))
+            name = f"subtle-detail-{transverse}-{turn}"
+            black, removed = paper_cleanup_changes(run, directory, name, pixels)
+            assert np.any(black & keep) and not np.any(removed & keep), name
+            assert np.count_nonzero(removed & target) > .7 * np.count_nonzero(black & target), name
+
+    shade = 33 * ramp
+    grain = np.random.default_rng(42).integers(-1, 2, shade.shape)
+    pixels = np.clip(np.rint(255 - shade) + grain - detail, 0, 255).astype(np.uint8)
+    black, removed = paper_cleanup_changes(run, directory, "faint-art-on-grain", pixels)
+    assert np.any(removed) and np.any(black & detail) and not np.any(removed & detail)
+
+    # A local dip changes one endpoint by one level on some scanlines.
+    local = 9 * np.exp(-.5 * (((x - 222) / 126) ** 2 + ((y - 423) / 170) ** 2))
+    pixels = np.rint(255 - shade - local).astype(np.uint8)
+    pixels[detail] -= 2
+    black, removed = paper_cleanup_changes(run, directory, "compound-shade", pixels)
+    assert np.any(removed) and not np.any(removed & detail)
+
+
+def test_paper_corners(run, directory):
+    y, x = np.indices((960, 1200))
+    tilt = np.rint((y - 480) / 145).astype(int)
+    sheet = (x >= 46 + tilt) & (x < 1154 + tilt) & (y >= 40) & (y < 920)
+    cut = sheet & (x - 46 - tilt + y - 40 < 55)
+    printed = (x >= 142 + tilt) & (y >= 58) & (x - 142 - tilt + y - 58 < 55)
+    page = np.where(sheet & ~cut & ~printed, 250, 72).astype(np.uint8)
+    for turn in range(4):
+        pixels, target, keep = (np.rot90(a, turn) for a in (page, cut, sheet & ~cut))
+        black, removed = paper_cleanup_changes(run, directory, f"clipped-{turn}", pixels)
+        assert np.count_nonzero(removed & target) > .8 * np.count_nonzero(black & target)
+        assert np.any(black & keep) and not np.any(removed & keep)
+    # A matching shape in a different ink color stays, even at the edge.
+    for tone in (73, 104):
+        page[cut] = tone
+        black, removed = paper_cleanup_changes(run, directory, f"ink-at-corner-{tone}", page)
+        assert np.any(black & cut) and not np.any(removed & sheet)
+    frame = (x >= 46) & (x < 1154) & (y >= 40) & (y < 920) & (x + y >= 141)
+    _, removed = paper_cleanup_changes(run, directory, "beveled-frame", np.where(frame, 250, 72).astype(np.uint8))
+    assert not np.any(removed)
+
+
 def test_paper_edge_defects(run, directory):
     height, width = 960, 1200
     y, x = np.indices((height, width))
@@ -440,6 +495,31 @@ def update_png_text(path, updates):
     path.write_bytes(b"".join(chunks))
 
 
+def test_paper_reuse(run, directory, source):
+    folder = directory / "paper-rerun"
+    folder.mkdir()
+    scan = folder / "scan.png"
+    Image.fromarray(source).save(scan, dpi=(300, 300))
+    run(folder)
+    ordinary = scan.with_stem("scan_sa")
+    saved = ordinary.read_bytes()
+    run(folder, "--clean-paper")
+    first = scan.with_stem("scan_sa_01")
+    with Image.open(first) as image:
+        key = image.info["smart-dither"]
+    assert ":paper2:" in key
+    update_png_text(first, {b"smart-dither": key.replace(":paper2:", ":paper1:").encode("ascii")})
+    old = first.read_bytes()
+    run(folder, "--clean-paper")
+    second = scan.with_stem("scan_sa_02")
+    with Image.open(second) as image:
+        assert image.info["smart-dither"] == key
+    assert "1 Seite wiederverwendet" in run(folder, "--clean-paper")
+    assert "1 Seite wiederverwendet" in run(folder)
+    assert ordinary.read_bytes() == saved and first.read_bytes() == old
+    assert len(list(folder.iterdir())) == 4
+
+
 def test_folder_release_and_interruption(executable, run, directory, source):
     folder = directory / "release-rerun"
     folder.mkdir()
@@ -552,9 +632,12 @@ def main():
         test_document_order(run, directory)
         test_paper_cleanup(run, directory)
         test_paper_shading(run, directory)
+        test_shading_detail(run, directory)
+        test_paper_corners(run, directory)
         test_paper_edge_defects(run, directory)
         test_folder_rerun(run, directory, source)
         test_folder_resume(run, directory)
+        test_paper_reuse(run, directory, source)
         test_folder_release_and_interruption(executable, run, directory, source)
         test_legacy_folder_output(run, directory, source)
         test_missing_inputs(executable, directory)
