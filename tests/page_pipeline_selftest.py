@@ -227,17 +227,114 @@ def test_paper_cleanup(run, directory):
     pixels[221:224, 225:228] = 110
     pixels[214:229, 215:219] = 42
 
-    scan = directory / "paper.png"
-    plain = directory / "paper-plain.png"
-    cleaned = directory / "paper-cleaned.png"
-    Image.fromarray(pixels).save(scan, dpi=(300, 300))
-    run(scan, "-o", plain)
-    run(scan, "-o", cleaned, "--clean-paper")
+    _, removed = paper_cleanup_changes(run, directory, "paper", pixels)
+    assert np.any(removed & streaks), "Repeating marks were retained"
+    assert not np.any(removed & ~streaks), "Content outside the marks changed"
+
+
+def paper_cleanup_changes(run, directory, name, pixels, *options):
+    source = directory / f"{name}.png"
+    plain = directory / f"{name}-plain.png"
+    cleaned = directory / f"{name}-cleaned.png"
+    Image.fromarray(pixels).save(source, dpi=(300, 300))
+    run(source, "-o", plain, *options)
+    run(source, "-o", cleaned, "--clean-paper", *options)
     with Image.open(plain) as a, Image.open(cleaned) as b:
         before, after = np.array(a), np.array(b)
-    assert np.any(~before & after & streaks), "Repeating marks were retained"
-    assert np.array_equal(before[~streaks], after[~streaks]), "Content outside the marks changed"
-    assert not np.any(before & ~after), "Cleanup added black pixels"
+    assert not np.any(before & ~after), name
+    return ~before, ~before & after
+
+
+def test_paper_shading(run, directory):
+    height, width = 960, 1200
+    y, x = np.indices((height, width))
+    shade = np.maximum(0, 33 * (1 - x / 535))
+    paper = np.rint(255 - shade).astype(np.uint8)
+    target = shade >= 8
+    for turns in range(4):
+        pixels, expected = (np.rot90(a, turns) for a in (paper, target))
+        black, removed = paper_cleanup_changes(run, directory, f"shade-{turns}", pixels)
+        assert np.count_nonzero(removed & expected) >= .9 * np.count_nonzero(black & expected), turns
+
+    black, removed = paper_cleanup_changes(run, directory, "shade-a4", paper, "--fit-a4")
+    assert black.shape == (3508, 2480)
+    top, left = (3508 - height) // 2, (2480 - width) // 2
+    region = np.s_[top:top+height, left:left+width]
+    assert np.count_nonzero(removed[region] & target) >= .9 * np.count_nonzero(black[region] & target)
+    assert np.count_nonzero(removed) == np.count_nonzero(removed[region])
+
+    # Exercise mild random grain, a broad ramp, faint ink and a soft graphic.
+    rng = np.random.default_rng(128)
+    noisy = np.clip(paper.astype(int) + rng.integers(-1, 2, paper.shape), 0, 255).astype(np.uint8)
+    ramp = np.rint(np.minimum(255, 222 + 36 * x / width + (y / height - .5) * 2)).astype(np.uint8)
+    graphic = 12 * np.exp(-0.5 * (((x - 210) / 36) ** 2 + ((y - 601) / 39) ** 2))
+    faint = ((y >= 460) & (y < 463) & (x >= 93) & (x < 156))
+    with_content = np.rint(paper - graphic).astype(np.uint8)
+    with_content[faint] -= 2
+    protected = (graphic >= 4) | faint
+    for name, pixels, shade_area, keep in (
+        ("noisy-shade", noisy, target, np.zeros_like(target)),
+        ("broad-ramp", ramp, ramp <= 247, np.zeros_like(target)),
+        ("shade-with-faint-ink", with_content, target & ~protected, protected),
+    ):
+        black, removed = paper_cleanup_changes(run, directory, name, pixels)
+        assert np.count_nonzero(removed & shade_area) >= .75 * np.count_nonzero(black & shade_area), name
+        assert not np.any(removed & keep), name
+
+    dense_ink = ((x >= 96) & (x < 770) & (y >= 72) & (y < height - 72) &
+                 (x % 18 < 8) & (y % 27 < 14))
+    dense_page = np.where(dense_ink, 65, paper).astype(np.uint8)
+    black, removed = paper_cleanup_changes(run, directory, "shade-with-dense-text", dense_page)
+    margins = target & ((y < 48) | (y >= height - 48))
+    assert np.count_nonzero(removed & margins) >= .9 * np.count_nonzero(black & margins)
+    assert not np.any(removed & dense_ink)
+
+    vignette = 29 * np.exp(-.5 * (((x - 590) / 74) ** 2 + ((y - 425) / 63) ** 2))
+    for name, pixels in (
+        ("pale-artwork", np.rint(255 - vignette).astype(np.uint8)),
+        ("inset-gradient", np.where((y >= 42) & (y < height - 42), paper, 255).astype(np.uint8)),
+        ("printed-bar", np.where(x < 293, 229, 255).astype(np.uint8)),
+    ):
+        _, removed = paper_cleanup_changes(run, directory, name, pixels)
+        assert not np.any(removed), name
+
+
+def test_paper_edge_defects(run, directory):
+    height, width = 960, 1200
+    y, x = np.indices((height, width))
+    left, top = 46, 40
+    sheet = (x >= left) & (x < width - left) & (y >= top) & (y < height - top)
+    notch = sheet & ((x - left) ** 2 + (y - height // 2) ** 2 < 32 ** 2)
+    lettering = ((x == left + 8) & (y >= 154) & (y < 191)) | (
+        (y == 174) & (x >= left + 8) & (x < left + 33))
+    circle = (x - left - 68) ** 2 + (y - 340) ** 2 < 19 ** 2
+    content = lettering | circle
+    page = np.where(sheet & ~notch, 250, 72).astype(np.uint8)
+    page[content] = 72
+    for turn in (0, 1, 2):
+        pixels, expected, keep = (np.rot90(a, turn) for a in (page, notch, content))
+        black, removed = paper_cleanup_changes(run, directory, f"edge-notch-{turn}", pixels)
+        assert np.count_nonzero(removed & expected) >= .9 * np.count_nonzero(black & expected), turn
+        assert not np.any(removed & keep), turn
+
+    tilt = np.rint((y - height / 2) / 145).astype(int)
+    tilted_sheet = (x >= left + tilt) & (x < width - left + tilt) & (y >= top) & (y < height - top)
+    spotted = np.where(tilted_sheet, 250, 72).astype(np.uint8)
+    outside_spot = (x - 19) ** 2 + (y - 590) ** 2 < 4 ** 2
+    spotted[outside_spot] = 135
+    spotted[content] = 72
+    black, removed = paper_cleanup_changes(run, directory, "outside-spot", spotted)
+    assert np.any(black & outside_spot)
+    assert np.all(removed[black & outside_spot])
+    assert not np.any(removed & content)
+
+    frame = np.where(sheet, 250, 72).astype(np.uint8)
+    margin_mark = np.full((height, width), 250, dtype=np.uint8)
+    margin_mark[(x - 28) ** 2 + (y - 680) ** 2 <= 18 ** 2] = 72
+    margin_mark[(x >= 18) & (x <= 41) & (y >= 23) & (y <= 26)] = 72
+    for name, pixels in (("printed-frame", frame), ("ambiguous-margin-marks", margin_mark)):
+        _, removed = paper_cleanup_changes(run, directory, name, pixels)
+        assert not np.any(removed), name
 
 
 def test_folder_rerun(run, directory, source):
@@ -454,6 +551,8 @@ def main():
         test_density(run, directory)
         test_document_order(run, directory)
         test_paper_cleanup(run, directory)
+        test_paper_shading(run, directory)
+        test_paper_edge_defects(run, directory)
         test_folder_rerun(run, directory, source)
         test_folder_resume(run, directory)
         test_folder_release_and_interruption(executable, run, directory, source)

@@ -25,6 +25,7 @@ set_target_properties(smartdither_core PROPERTIES
 add_executable(smart-dither
     src/smartdither_cli.cpp
     src/sd_paper_cleanup.cpp
+    src/sd_paper_background.cpp
     src/sd_image_io.cpp
 )
 target_include_directories(smart-dither PRIVATE include third_party)

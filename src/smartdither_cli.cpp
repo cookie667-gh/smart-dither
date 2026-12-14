@@ -347,6 +347,7 @@ static std::string png_processing_settings(const Options& opt) {
     constexpr int renderer_version = 1;
     std::string settings = std::to_string(renderer_version);
     for (const auto value : values) settings += ':' + std::to_string(value);
+    if (opt.clean_paper) settings += ":paper1";
     return settings;
 }
 
@@ -451,6 +452,7 @@ static PageResult dither_gray_page(
         dx *= 2.0f; dy *= 2.0f;
     }
 
+    sd::PaperArea paper_area{0, 0, w, h};
     if (opt.fit_a4) {
         int a4_w = static_cast<int>(std::lround(8.267716535 * dx));
         int a4_h = static_cast<int>(std::lround(11.692913386 * dy));
@@ -469,6 +471,8 @@ static PageResult dither_gray_page(
             std::vector<uint8_t> canvas(static_cast<size_t>(a4_w) * static_cast<size_t>(a4_h), 255);
             int ox = (a4_w - w) / 2;
             int oy = (a4_h - h) / 2;
+            paper_area.x = ox;
+            paper_area.y = oy;
             for (int y = 0; y < h; ++y)
                 std::memcpy(canvas.data() + static_cast<size_t>(oy + y) * a4_w + ox,
                             gray.data() + static_cast<size_t>(y) * w, static_cast<size_t>(w));
@@ -533,7 +537,7 @@ static PageResult dither_gray_page(
             res.paper_skip_reason = "Eingabe-DPI ausserhalb 300 +/- 2";
         } else {
             try {
-                res.paper_removed = sd::clean_paper(gray, res.packed, w, h);
+                res.paper_removed = sd::clean_paper(gray, res.packed, w, h, paper_area);
                 res.ms_paper = ms_since(t_dither, Clock::now());
             } catch (const std::bad_alloc&) {
                 res.err = "Papierbereinigung fehlgeschlagen (Speicherfehler).";

@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- Extend `--clean-paper` to broad paper shading and marks outside a confirmed sheet boundary, including open edge notches.
+
 ### Changed
 - Report elapsed time, new output size, and new and reused page counts after successful CLI runs. With `--profile`, show filenames, skip and reuse reasons and separate timings for dithering and paper cleanup.
 

@@ -1,4 +1,5 @@
 #include "sd_paper_cleanup.hpp"
+#include "sd_paper_background.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,7 +31,7 @@ constexpr double min_bright_in_collar = .91 * (collar_rows * tile_width);
 constexpr int sharp_delta = 34;
 constexpr double max_sharp_in_row = .20 * tile_width;
 
-enum Mark : uint8_t { roller = 1, protect = 2, halo = 4, toner = 8 };
+enum Mark : uint8_t { roller = 1, protect = 2, halo = 4, toner = 8, background = 16 };
 
 struct View {
     int width;
@@ -861,8 +862,11 @@ void mark_toner(Mask& marks, std::span<const uint8_t> gray, int width, int heigh
 } // namespace
 
 std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed,
-                        int width, int height) {
-    if (width <= 0 || height <= 0 || std::max(width, height) <= 3 * min_pitch) return 0;
+                        int width, int height, PaperArea area) {
+    if (width <= 0 || height <= 0 || area.x < 0 || area.y < 0 ||
+        area.width <= 0 || area.height <= 0 || area.width > width - area.x ||
+        area.height > height - area.y)
+        return 0;
     const auto pixels = static_cast<std::size_t>(width) * height;
     const auto row_bytes = (static_cast<std::size_t>(width) + 7) / 8;
     if (pixels > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
@@ -870,7 +874,8 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
         return 0;
 
     Mask marks(pixels);
-    {
+    int periodic_marks = 0;
+    if (std::max(width, height) > 3 * min_pitch) {
         Mask forward(pixels), backward(pixels);
         for (bool transpose : {false, true}) {
             if (transpose) {
@@ -879,22 +884,27 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
             }
             scan_streaks(gray, width, height, transpose, forward, backward);
             for (std::size_t i = 0; i < pixels; ++i) {
-                marks[i] |= (forward[i] & backward[i]) & (roller | halo);
+                const int confirmed = (forward[i] & backward[i]) & (roller | halo);
+                marks[i] |= confirmed;
+                periodic_marks |= confirmed;
                 marks[i] |= (forward[i] | backward[i]) & protect;
             }
         }
     }
-    mark_toner(marks, gray, width, height);
+    if (periodic_marks & roller) mark_toner(marks, gray, width, height);
+    const auto offset = static_cast<std::size_t>(area.y) * width + area.x;
+    const bool found_background = mark_paper_background(gray.subspan(offset), area.width, area.height,
+                                                        width, std::span(marks).subspan(offset), background);
+    if (!periodic_marks && !found_background) return 0;
 
-    // Background tones and physical shapes stay in the output when there is
-    // no corroboration. Apply the veto after both artifact detectors.
+    // Apply the content veto after all detectors have marked their candidates.
     std::size_t cleared = 0;
     for (int y = 0; y < height; ++y) {
         const auto source_row = static_cast<std::size_t>(y) * width;
         const auto output_row = static_cast<std::size_t>(y) * row_bytes;
         for (int x = 0; x < width; ++x) {
             const auto flag = marks[source_row + x];
-            if (!(flag & (roller | halo | toner)) || (flag & protect)) continue;
+            if (!(flag & (roller | halo | toner | background)) || (flag & protect)) continue;
             auto& byte = packed[output_row + x / 8];
             const auto bit = static_cast<uint8_t>(0x80u >> (x & 7));
             if (!(byte & bit)) {
