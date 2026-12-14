@@ -31,6 +31,7 @@ constexpr int bright_threshold = 240;
 constexpr double min_bright_in_collar = .91 * (collar_rows * tile_width);
 constexpr int sharp_delta = 34;
 constexpr double max_sharp_in_row = .20 * tile_width;
+constexpr int max_profile_density = 65;
 
 enum Mark : uint8_t { roller = 1, protect = 2, halo = 4, toner = 8, background = 16 };
 
@@ -59,25 +60,28 @@ struct Run {
 
 using Runs = std::array<Run, repeats>;
 
-std::vector<Run> row_runs(const std::vector<int>& counts, int radius, int threshold,
+template <typename Count>
+std::vector<Run> row_runs(const std::vector<Count>& counts, int radius, int threshold,
                           int min_length, int max_length) {
     std::vector<Run> runs;
     const int rows = static_cast<int>(counts.size());
-    int first = -1;
-    for (int row = 0; row <= rows; ++row) {
-        bool active = false;
-        if (row < rows) {
-            const auto begin = counts.begin() + std::max(0, row - radius);
-            const auto end = counts.begin() + std::min(rows, row + radius + 1);
-            active = *std::max_element(begin, end) >= threshold;
+    Run active{0, 0};
+    const auto finish = [&] {
+        if (active.length() >= min_length && active.length() <= max_length)
+            runs.push_back(active);
+    };
+    // Merge the neighborhoods of rows that reach the threshold.
+    for (int row = 0; row < rows; ++row) {
+        if (counts[row] < threshold) continue;
+        const int first = std::max(0, row - radius);
+        const int end = row + std::min(rows - row, radius + 1);
+        if (first > active.end) {
+            finish();
+            active.first = first;
         }
-        if (active && first < 0) first = row;
-        if (!active && first >= 0) {
-            if (row - first >= min_length && row - first <= max_length)
-                runs.push_back({first, row});
-            first = -1;
-        }
+        active.end = end;
     }
+    finish();
     return runs;
 }
 
@@ -130,24 +134,30 @@ struct Gaussian {
 
     Gaussian(double y, double x) : vertical(gaussian_kernel(y)), horizontal(gaussian_kernel(x)) {}
 
-    Patch operator()(const Patch& patch) const {
-        Patch mid(patch_area), result(patch_area);
+    Patch operator()(const Patch& patch, const Patch* one_row_earlier = nullptr) const {
+        Patch result(patch_area);
         const int ry = static_cast<int>(vertical.size()) / 2;
         const int rx = static_cast<int>(horizontal.size()) / 2;
+        // A patch starting one row earlier has identical results wherever
+        // both vertical kernels lie entirely inside their patch boundaries.
+        const int reuse_end = patch_height - ry - 1;
         for (int y = 0; y < patch_height; ++y) {
+            if (one_row_earlier && y >= ry && y < reuse_end) {
+                std::copy_n(one_row_earlier->data() + patch_index(y + 1, 0), tile_width,
+                            result.data() + patch_index(y, 0));
+                continue;
+            }
+            std::array<float, tile_width> row{};
             std::array<double, tile_width> sums{};
             for (int d = -ry; d <= ry; ++d) {
-                const float* row = patch.data() + patch_index(reflect(y + d, patch_height), 0);
+                const float* source = patch.data() + patch_index(reflect(y + d, patch_height), 0);
                 const double weight = vertical[d + ry];
                 for (int x = 0; x < tile_width; ++x)
-                    sums[x] += weight * row[x];
+                    sums[x] += weight * source[x];
             }
             for (int x = 0; x < tile_width; ++x)
-                mid[patch_index(y, x)] = static_cast<float>(sums[x]);
-        }
-        for (int y = 0; y < patch_height; ++y) {
-            const float* row = mid.data() + patch_index(y, 0);
-            std::array<double, tile_width> sums{};
+                row[x] = static_cast<float>(sums[x]);
+            sums.fill(0);
             for (int d = -rx; d <= rx; ++d) {
                 const double weight = horizontal[d + rx];
                 for (int x = 0; x < rx; ++x)
@@ -188,14 +198,19 @@ Patch extremum(const Patch& patch, int radius, Compare select) {
 }
 
 Mask dilate(Mask mask, int radius) {
+    // The input is a binary mask. Repeating an edge row leaves its OR unchanged.
     Mask next(patch_area);
     for (int step = 0; step < radius; ++step) {
         for (int y = 0; y < patch_height; ++y) {
-            for (int x = 0; x < tile_width; ++x) {
-                const int i = patch_index(y, x);
-                next[i] = mask[i] || (x > 0 && mask[i - 1]) || (x + 1 < tile_width && mask[i + 1]) ||
-                          (y > 0 && mask[i - tile_width]) || (y + 1 < patch_height && mask[i + tile_width]);
-            }
+            const auto* row = mask.data() + patch_index(y, 0);
+            const auto* above = mask.data() + patch_index(std::max(0, y - 1), 0);
+            const auto* below = mask.data() + patch_index(std::min(patch_height - 1, y + 1), 0);
+            auto* out = next.data() + patch_index(y, 0);
+            out[0] = row[0] | row[1] | above[0] | below[0];
+            for (int x = 1; x + 1 < tile_width; ++x)
+                out[x] = row[x - 1] | row[x] | row[x + 1] | above[x] | below[x];
+            constexpr int last = tile_width - 1;
+            out[last] = row[last - 1] | row[last] | above[last] | below[last];
         }
         mask.swap(next);
     }
@@ -211,15 +226,20 @@ Mask coherent_strokes(const Patch& patch) {
     constexpr Point directions[]{{3, 0}, {3, -1}, {3, 1}, {2, -2}, {2, 2}, {1, -3}, {1, 3}, {0, 3}};
     for (const auto [dy, dx] : directions) {
         Mask strong(patch_area);
+        const int edge = std::abs(dx);
         for (int y = 0; y < patch_height; ++y) {
-            for (int x = 0; x < tile_width; ++x) {
-                const float near = smooth[patch_index(std::clamp(y - dy, 0, patch_height - 1),
-                                                      std::clamp(x - dx, 0, tile_width - 1))];
-                const float far = smooth[patch_index(std::clamp(y + dy, 0, patch_height - 1),
-                                                     std::clamp(x + dx, 0, tile_width - 1))];
-                const int i = patch_index(y, x);
-                strong[i] = std::min(near, far) - smooth[i] > 7;
-            }
+            const auto* center = smooth.data() + patch_index(y, 0);
+            const auto* near = smooth.data() + patch_index(std::max(0, y - dy), 0);
+            const auto* far = smooth.data() + patch_index(std::min(patch_height - 1, y + dy), 0);
+            auto* values = strong.data() + patch_index(y, 0);
+            const auto set_edge = [&](int x) {
+                values[x] = std::min(near[std::clamp(x - dx, 0, tile_width - 1)],
+                                     far[std::clamp(x + dx, 0, tile_width - 1)]) - center[x] > 7;
+            };
+            for (int x = 0; x < edge; ++x) set_edge(x);
+            for (int x = edge; x < tile_width - edge; ++x)
+                values[x] = std::min(near[x - dx], far[x + dx]) - center[x] > 7;
+            for (int x = tile_width - edge; x < tile_width; ++x) set_edge(x);
         }
         const double length = std::max(std::abs(dy), std::abs(dx));
         std::array<Point, 9> line{};
@@ -227,18 +247,21 @@ Mask coherent_strokes(const Patch& patch) {
             line[t + 4] = {static_cast<int>(std::nearbyint(t * dx / length)),
                            static_cast<int>(std::nearbyint(-t * dy / length))};
         for (int y = 0; y < patch_height; ++y) {
+            std::array<uint8_t, tile_width> hits{};
+            for (const auto [off_y, off_x] : line) {
+                const int yy = y + off_y;
+                if (yy < 0 || yy >= patch_height) continue;
+                const auto* row = strong.data() + patch_index(yy, 0);
+                for (int x = std::max(0, -off_x); x < tile_width - std::max(0, off_x); ++x)
+                    hits[x] += row[x + off_x];
+            }
             for (int x = 0; x < tile_width; ++x) {
-                std::array<int, 9> span{};
-                int points = 0, hits = 0;
-                for (auto [off_y, off_x] : line) {
+                if (hits[x] < 7) continue;
+                for (const auto [off_y, off_x] : line) {
                     const int yy = y + off_y, xx = x + off_x;
                     if (yy < 0 || yy >= patch_height || xx < 0 || xx >= tile_width) continue;
-                    const int i = patch_index(yy, xx);
-                    span[points++] = i;
-                    hits += strong[i];
+                    protect_stroke[patch_index(yy, xx)] = 1;
                 }
-                if (hits >= 7)
-                    for (int j = 0; j < points; ++j) protect_stroke[span[j]] = 1;
             }
         }
     }
@@ -295,7 +318,9 @@ AlignedPatches align_patches(std::span<const uint8_t> gray, const View& view, in
     const auto blurred_at = [&](int first, Patch& scratch) -> const Patch& {
         const auto cached = alignment_cache.find(first);
         if (cached != alignment_cache.end()) return cached->second;
-        auto blurred = alignment(extract(first));
+        const auto previous = alignment_cache.find(first - 1);
+        const auto* earlier = previous == alignment_cache.end() ? nullptr : &previous->second;
+        auto blurred = alignment(extract(first), earlier);
         if (alignment_cache.size() < max_cached_alignment_patches)
             return alignment_cache.emplace(first, std::move(blurred)).first->second;
         scratch = std::move(blurred);
@@ -334,6 +359,23 @@ Patch align_peer(const Patch& patch, const Patch& target, const Patch& profile) 
     // all terms are nonnegative. Preserve lexicographic ties explicitly.
     const auto evaluate = [&](int dy, int dx) {
         const double penalty = .065 * (std::abs(dy) + std::abs(dx));
+        // The fixed-point partial sums are exact. Each term rounds down,
+        // so monotonic addition bounds the original floating-point sum.
+        constexpr int scale = 4096;
+        // Allow one extra level for rounding in the normalized Gaussian.
+        static_assert(static_cast<int64_t>(inner_area) * (max_profile_density + 1) * scale <=
+                      std::numeric_limits<int>::max());
+        if (dy || dx) {
+            int lower_bound = 0;
+            for (int y = 5; y < patch_height - 5; ++y) {
+                for (int x = 10; x < tile_width - 10; ++x) {
+                    const float difference = std::abs(target[patch_index(y, x)] -
+                                                      profile[patch_index(y - dy, x - dx)]);
+                    lower_bound += static_cast<int>(difference * scale);
+                }
+                if (static_cast<double>(lower_bound) / scale / inner_area + penalty > best) return;
+            }
+        }
         double cost = 0;
         for (int y = 5; y < patch_height - 5; ++y) {
             for (int x = 10; x < tile_width - 10; ++x)
@@ -470,7 +512,7 @@ void compare_streaks(std::span<const uint8_t> gray, const View& view, int left,
     const auto expanded = dilate(std::move(support), 4);
     for (int k = 0; k < repeats; ++k) {
         auto density = aligned.pixels[k];
-        for (float& value : density) value = std::clamp(250 - value, 0.0f, 65.0f);
+        for (float& value : density) value = std::clamp(250 - value, 0.0f, static_cast<float>(max_profile_density));
         profiles[k] = profile(density);
     }
     for (int k = 0; k < repeats; ++k)
@@ -478,7 +520,7 @@ void compare_streaks(std::span<const uint8_t> gray, const View& view, int left,
 }
 
 void find_streaks(std::span<const uint8_t> gray, const View& view, int left,
-                  const std::vector<int>& dark, const std::vector<int>& bright_prefix,
+                  const std::vector<uint8_t>& dark, const std::vector<int>& bright_prefix,
                   Mask& marks) {
     const int last = view.rows() - patch_height;
     const auto has_bright_collars = [&](int first) {
@@ -566,7 +608,8 @@ void scan_streaks(std::span<const uint8_t> gray, int width, int height, bool tra
         columns.insert(last - col);
     }
 
-    std::vector<int> dark(rows), bright(rows), reverse_dark(rows);
+    static_assert(tile_width <= std::numeric_limits<uint8_t>::max());
+    std::vector<uint8_t> dark(rows), bright(rows), reverse_dark(rows);
     std::vector<int> bright_prefix(static_cast<std::size_t>(rows) + 1);
     std::vector<int> reverse_bright_prefix(static_cast<std::size_t>(rows) + 1);
     for (int left : columns) {
@@ -674,7 +717,7 @@ std::vector<Spot> toner_spots(std::span<const uint8_t> gray, const Mask& marks,
             area += hi - lo + 1;
             return hi;
         };
-        add_run(top, left);
+        start = top * width + add_run(top, left);
         for (std::size_t j = 0; j < spans.size(); ++j) {
             const auto run = spans[j];
             for (int y : {run.y - 1, run.y + 1}) {
@@ -702,7 +745,7 @@ std::vector<Spot> toner_spots(std::span<const uint8_t> gray, const Mask& marks,
                 blocked = blocked || (marks[pos] & protect);
             }
         }
-        if (area < 4 || area > 65 || !dark || blocked) continue;
+        if (area < 4 || !dark || blocked) continue;
         const int w = right - left + 1, h = bottom - top + 1;
         if (std::max(w, h) > 11 || std::max(w, h) > 3 * std::min(w, h)) continue;
         Spot spot{{top, left}, w, h, area,
@@ -721,12 +764,15 @@ std::vector<Spot> toner_spots(std::span<const uint8_t> gray, const Mask& marks,
             continue;
         int bright = 0;
         bool adjacent_content = false;
-        for (int yy = y - pad; yy < y + spot.height + pad; ++yy) {
+        for (int yy = y - pad; yy < y + spot.height + pad && !adjacent_content; ++yy) {
             for (int xx = x - pad; xx < x + spot.width + pad; ++xx) {
                 const int pos = yy * width + xx;
-                bright += gray[pos] >= 242;
                 // The component itself is already known to be small.
-                adjacent_content = adjacent_content || labels[pos] == large;
+                if (labels[pos] == large) {
+                    adjacent_content = true;
+                    break;
+                }
+                bright += gray[pos] >= 242;
             }
         }
         if (!adjacent_content && bright >= .91 * (spot.height + 2 * pad) * (spot.width + 2 * pad))
