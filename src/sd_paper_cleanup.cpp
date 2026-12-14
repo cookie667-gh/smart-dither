@@ -166,14 +166,22 @@ struct Gaussian {
 
 template <class Compare>
 Patch extremum(const Patch& patch, int radius, Compare select) {
-    Patch result(patch_area);
+    Patch mid = patch;
     for (int y = 0; y < patch_height; ++y) {
-        for (int x = 0; x < tile_width; ++x) {
-            float value = patch[patch_index(y, x)];
-            for (int yy = std::max(0, y - radius); yy <= std::min(patch_height - 1, y + radius); ++yy)
-                for (int xx = std::max(0, x - radius); xx <= std::min(tile_width - 1, x + radius); ++xx)
-                    value = select(value, patch[patch_index(yy, xx)]);
-            result[patch_index(y, x)] = value;
+        for (int d = -radius; d <= radius; ++d) {
+            for (int x = std::max(0, -d); x < tile_width - std::max(0, d); ++x) {
+                const int i = patch_index(y, x);
+                mid[i] = select(mid[i], patch[i + d]);
+            }
+        }
+    }
+    Patch result = mid;
+    for (int y = 0; y < patch_height; ++y) {
+        for (int yy = std::max(0, y - radius); yy <= std::min(patch_height - 1, y + radius); ++yy) {
+            for (int x = 0; x < tile_width; ++x) {
+                const int i = patch_index(y, x);
+                result[i] = select(result[i], mid[patch_index(yy, x)]);
+            }
         }
     }
     return result;
@@ -322,20 +330,27 @@ Patch align_peer(const Patch& patch, const Patch& target, const Patch& profile) 
     int best_y = 0, best_x = 0;
     double best = std::numeric_limits<double>::infinity();
     constexpr int inner_area = (patch_height - 10) * (tile_width - 20);
-    for (int dy = -4; dy <= 4; ++dy) {
-        for (int dx = -8; dx <= 8; ++dx) {
-            double cost = 0;
-            for (int y = 5; y < patch_height - 5; ++y)
-                for (int x = 10; x < tile_width - 10; ++x)
-                    cost += std::abs(target[patch_index(y, x)] - profile[patch_index(y - dy, x - dx)]);
-            cost = cost / inner_area + .065 * (std::abs(dy) + std::abs(dx));
-            if (cost < best) {
-                best = cost;
-                best_y = dy;
-                best_x = dx;
-            }
+    // Try the unshifted peer first. Partial sums are lower bounds because
+    // all terms are nonnegative. Preserve lexicographic ties explicitly.
+    const auto evaluate = [&](int dy, int dx) {
+        const double penalty = .065 * (std::abs(dy) + std::abs(dx));
+        double cost = 0;
+        for (int y = 5; y < patch_height - 5; ++y) {
+            for (int x = 10; x < tile_width - 10; ++x)
+                cost += std::abs(target[patch_index(y, x)] - profile[patch_index(y - dy, x - dx)]);
+            if (cost / inner_area + penalty > best) return;
         }
-    }
+        cost = cost / inner_area + penalty;
+        if (cost < best || (cost == best && std::pair{dy, dx} < std::pair{best_y, best_x})) {
+            best = cost;
+            best_y = dy;
+            best_x = dx;
+        }
+    };
+    evaluate(0, 0);
+    for (int dy = -4; dy <= 4; ++dy)
+        for (int dx = -8; dx <= 8; ++dx)
+            if (dy || dx) evaluate(dy, dx);
     Patch shifted(patch_area, 255);
     for (int y = std::max(0, best_y); y < std::min(patch_height, patch_height + best_y); ++y)
         for (int x = std::max(0, best_x); x < std::min(tile_width, tile_width + best_x); ++x)
@@ -634,61 +649,73 @@ struct Spot {
     std::bitset<121> shape;
 };
 
-struct DotCandidate {
-    Spot spot;
-    int label;
-};
-
 std::vector<Spot> toner_spots(std::span<const uint8_t> gray, const Mask& marks,
                               int width, int height) {
-    std::vector<int> labels(marks.size()), sizes{0}, pixels;
-    std::vector<DotCandidate> candidates;
+    // Flood whole horizontal runs. The isolation check only needs to know
+    // whether a neighbor belongs to a large component.
+    enum : uint8_t { unseen, small, large };
+    Mask labels(marks.size());
+    struct Span { int y, left, right; };
+    std::vector<Span> spans;
+    std::vector<Spot> candidates;
     for (int start = 0; start < static_cast<int>(gray.size()); ++start) {
-        if (labels[start] || gray[start] >= 225) continue;
-        const int label = static_cast<int>(sizes.size());
+        if (gray[start] >= 225 || labels[start]) continue;
         int top = start / width, bottom = top, left = start % width, right = left;
-        int sum_y = 0, sum_x = 0;
+        int sum_y = 0, sum_x = 0, area = 0;
         bool dark = false, blocked = false;
-        pixels.clear();
-        pixels.push_back(start);
-        labels[start] = label;
-        for (std::size_t j = 0; j < pixels.size(); ++j) {
-            const int pos = pixels[j], y = pos / width, x = pos % width;
-            // Keep geometry only while the component might be a small dot.
-            if (pixels.size() <= 65) {
-                top = std::min(top, y); bottom = std::max(bottom, y);
-                left = std::min(left, x); right = std::max(right, x);
-                sum_y += y;
+        spans.clear();
+        const auto add_run = [&](int y, int x) {
+            const int row = y * width;
+            int lo = x, hi = x;
+            while (lo && gray[row + lo - 1] < 225) --lo;
+            while (hi + 1 < width && gray[row + hi + 1] < 225) ++hi;
+            spans.push_back({y, lo, hi});
+            std::fill_n(labels.data() + row + lo, hi - lo + 1, small);
+            area += hi - lo + 1;
+            return hi;
+        };
+        add_run(top, left);
+        for (std::size_t j = 0; j < spans.size(); ++j) {
+            const auto run = spans[j];
+            for (int y : {run.y - 1, run.y + 1}) {
+                if (y < 0 || y >= height) continue;
+                for (int x = std::max(0, run.left - 1); x <= std::min(width - 1, run.right + 1); ++x) {
+                    const int pos = y * width + x;
+                    if (gray[pos] < 225 && !labels[pos]) x = add_run(y, x);
+                }
+            }
+        }
+        if (area > 65) {
+            for (auto run : spans)
+                std::fill_n(labels.data() + run.y * width + run.left, run.right - run.left + 1, large);
+            continue;
+        }
+        for (auto run : spans) {
+            bottom = std::max(bottom, run.y);
+            left = std::min(left, run.left);
+            right = std::max(right, run.right);
+            for (int x = run.left; x <= run.right; ++x) {
+                const int pos = run.y * width + x;
+                sum_y += run.y;
                 sum_x += x;
                 dark = dark || gray[pos] <= 180;
                 blocked = blocked || (marks[pos] & protect);
             }
-            for (int yy = std::max(0, y - 1); yy <= std::min(height - 1, y + 1); ++yy) {
-                for (int xx = std::max(0, x - 1); xx <= std::min(width - 1, x + 1); ++xx) {
-                    const int next = yy * width + xx;
-                    if (!labels[next] && gray[next] < 225) {
-                        labels[next] = label;
-                        pixels.push_back(next);
-                    }
-                }
-            }
         }
-
-        const int area = static_cast<int>(pixels.size());
-        sizes.push_back(area);
         if (area < 4 || area > 65 || !dark || blocked) continue;
         const int w = right - left + 1, h = bottom - top + 1;
         if (std::max(w, h) > 11 || std::max(w, h) > 3 * std::min(w, h)) continue;
         Spot spot{{top, left}, w, h, area,
                   {sum_y / static_cast<double>(area), sum_x / static_cast<double>(area)}, {}};
-        for (int pos : pixels)
-            spot.shape.set((pos / width - top) * 11 + pos % width - left);
-        candidates.push_back({spot, label});
+        for (auto run : spans)
+            for (int x = run.left; x <= run.right; ++x)
+                spot.shape.set((run.y - top) * 11 + x - left);
+        candidates.push_back(spot);
     }
 
     std::vector<Spot> isolated;
     constexpr int pad = 13;
-    for (const auto& [spot, label] : candidates) {
+    for (const auto& spot : candidates) {
         const auto [y, x] = spot.origin;
         if (y < pad || x < pad || y + spot.height + pad > height || x + spot.width + pad > width)
             continue;
@@ -699,7 +726,7 @@ std::vector<Spot> toner_spots(std::span<const uint8_t> gray, const Mask& marks,
                 const int pos = yy * width + xx;
                 bright += gray[pos] >= 242;
                 // The component itself is already known to be small.
-                adjacent_content = adjacent_content || (labels[pos] != label && sizes[labels[pos]] > 65);
+                adjacent_content = adjacent_content || labels[pos] == large;
             }
         }
         if (!adjacent_content && bright >= .91 * (spot.height + 2 * pad) * (spot.width + 2 * pad))
