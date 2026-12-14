@@ -32,10 +32,6 @@ struct Side {
     }
 };
 
-struct PaperTile {
-    int mean = -1;
-};
-
 bool coherent_step(const uint8_t* current, const uint8_t* neighbor, std::ptrdiff_t stride,
                    int available, int delta) {
     const int span = std::abs(delta) == max_local_step ? 4 : 6;
@@ -47,7 +43,7 @@ bool coherent_step(const uint8_t* current, const uint8_t* neighbor, std::ptrdiff
     return true;
 }
 
-PaperTile read_tile(std::span<const uint8_t> gray, int width, int height, int stride, int left, int top) {
+int read_tile(std::span<const uint8_t> gray, int width, int height, int stride, int left, int top) {
     const int right = left + std::min(tile_size, width - left);
     const int bottom = top + std::min(tile_size, height - top);
     int low = 255, high = 0, sum = 0;
@@ -59,7 +55,7 @@ PaperTile read_tile(std::span<const uint8_t> gray, int width, int height, int st
             const int vertical = y > 0 ? v - (row - stride)[x] : 0;
             if (v < min_paper_tone || std::abs(horizontal) > max_local_step ||
                 std::abs(vertical) > max_local_step) {
-                return {};
+                return -1;
             }
             // Grain can make an isolated weak step. Protect strokes whose
             // weak edge continues along several pixels in the other axis.
@@ -67,16 +63,41 @@ PaperTile read_tile(std::span<const uint8_t> gray, int width, int height, int st
                  coherent_step(row + x, row + x - 1, stride, y + 1, horizontal)) ||
                 (std::abs(vertical) >= 2 &&
                  coherent_step(row + x, row + x - stride, 1, x + 1, vertical)))
-                return {};
+                return -1;
             low = std::min(low, v);
             high = std::max(high, v);
             sum += v;
         }
     }
-    if (high - low > 9) return {};
+    if (high - low > 9) return -1;
     const int area = (right - left) * (bottom - top);
-    return {(sum + area / 2) / area};
+    return (sum + area / 2) / area;
 }
+
+// A side cannot qualify without two shaded corner tiles. Read only the
+// evidence required so far and share it across all four orientations.
+class PaperTiles {
+public:
+    PaperTiles(std::span<const uint8_t> gray, int width, int height, int stride, int cols, int rows)
+        : gray_(gray), width_(width), height_(height), stride_(stride), cols_(cols),
+          means_(static_cast<std::size_t>(cols) * rows, unread) {}
+
+    int operator[](std::size_t index) {
+        auto& mean = means_[index];
+        if (mean == unread) {
+            const int left = static_cast<int>(index % cols_) * tile_size;
+            const int top = static_cast<int>(index / cols_) * tile_size;
+            mean = read_tile(gray_, width_, height_, stride_, left, top);
+        }
+        return mean;
+    }
+
+private:
+    static constexpr int unread = -2;
+    std::span<const uint8_t> gray_;
+    int width_, height_, stride_, cols_;
+    std::vector<int> means_;
+};
 
 struct Gradient {
     int first, last;
@@ -87,13 +108,13 @@ struct Gradient {
     int darkest() const { return std::min(first, last); }
 };
 
-bool supported(const std::vector<PaperTile>& tiles, const Side& side, int depth, Gradient gradient) {
+bool supported(PaperTiles& tiles, const Side& side, int depth, Gradient gradient) {
     std::array<int, 4> count{}, matching{};
     for (int along = 0; along < side.length(); ++along) {
         const auto band = static_cast<std::size_t>(along) * count.size() / side.length();
         ++count[band];
         const int expected = gradient.tone(along, side.length());
-        matching[band] += std::abs(tiles[side.index(depth, along)].mean - expected) <= 3;
+        matching[band] += std::abs(tiles[side.index(depth, along)] - expected) <= 3;
     }
     int supported_bands = 0;
     for (std::size_t band = 0; band < count.size(); ++band)
@@ -103,13 +124,13 @@ bool supported(const std::vector<PaperTile>& tiles, const Side& side, int depth,
 
 // Require paper at both ends of each strip and across three bands on the
 // shaded side. A broad ramp can then pass through text in the middle.
-int shading_depth(const std::vector<PaperTile>& tiles, const Side& side) {
+int shading_depth(PaperTiles& tiles, const Side& side) {
     if (side.length() < 12 || side.depth() < 8) return 0;
     Gradient previous{};
     int rising_steps = 0, bright_rows = 0;
     for (int depth = 0; depth < side.depth(); ++depth) {
-        const Gradient tone{tiles[side.index(depth, 0)].mean,
-                            tiles[side.index(depth, side.length() - 1)].mean};
+        const Gradient tone{tiles[side.index(depth, 0)],
+                            tiles[side.index(depth, side.length() - 1)]};
         if (tone.darkest() < 0) return 0;
         if (!depth) {
             if (std::max(tone.first, tone.last) > 237) return 0;
@@ -135,7 +156,7 @@ struct Scanline {
 // transverse gradient, interpolate between them within quantization error.
 // Only accept grain when it is visible in both margins along the shadow.
 bool mark_shading(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint8_t flag,
-                  const Side& page, const std::vector<PaperTile>& tiles, const Side& grid) {
+                  const Side& page, PaperTiles& tiles, const Side& grid) {
     const int depth = shading_depth(tiles, grid);
     if (!depth) return false;
     const int limit = depth * tile_size;
@@ -171,7 +192,8 @@ bool mark_shading(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint8
     const int guard = exact ? 2 : tile_size;
     const int rows = (length + guard - 1) / guard;
     const int cols = limit / guard;
-    std::vector<uint8_t> valid(static_cast<std::size_t>(rows) * cols, 1);
+    const int pitch = cols + 2;
+    std::vector<uint8_t> valid(static_cast<std::size_t>(rows + 2) * pitch, 1);
     for (int d = 0; d < limit; ++d) {
         const auto [first, last, low, high] = reference[d];
         const int strip = page.far ? grid.depth() - 1 - (page.depth() - 1 - d) / tile_size : d / tile_size;
@@ -179,7 +201,7 @@ bool mark_shading(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint8
             const int value = gray[page.index(d, a)];
             bool matches;
             if (!smooth) {
-                matches = value >= low && value <= high && tiles[grid.index(strip, a / tile_size)].mean >= 0;
+                matches = value >= low && value <= high && tiles[grid.index(strip, a / tile_size)] >= 0;
             } else if (!slope) {
                 // Allow a one-level rounding difference in the buffer only.
                 // The pixel we actually clear must match the brighter end.
@@ -191,18 +213,16 @@ bool mark_shading(std::span<const uint8_t> gray, std::span<uint8_t> marks, uint8
                           (!a || (value - gray[page.index(d, a - 1)]) * slope >= 0) &&
                           (!d || value >= gray[page.index(d - 1, a)]);
             }
-            if (!matches) valid[(a / guard) * cols + d / guard] = 0;
+            if (!matches) valid[(a / guard + 1) * pitch + d / guard + 1] = 0;
         }
     }
 
     bool found = false;
-    for (int x = 0; x + 1 < cols; ++x) {
-        for (int y = 0; y < rows; ++y) {
-            bool clear = true;
-            for (int i = std::max(y - 1, 0); i <= std::min(y + 1, rows - 1); ++i)
-                for (int j = std::max(x - 1, 0); j <= x + 1; ++j)
-                    clear &= valid[i * cols + j] != 0;
-            if (!clear) continue;
+    for (int y = 0; y < rows; ++y) {
+        for (int x = 0; x + 1 < cols; ++x) {
+            const auto* center = valid.data() + (y + 1) * pitch + x + 1;
+            const auto clear = [](const uint8_t* p) { return p[-1] & p[0] & p[1]; };
+            if (!(clear(center - pitch) & clear(center) & clear(center + pitch))) continue;
             for (int d = x * guard; d < (x + 1) * guard; ++d) {
                 for (int a = y * guard; a < std::min((y + 1) * guard, length); ++a) {
                     const auto pos = page.index(d, a);
@@ -503,12 +523,7 @@ bool mark_paper_background(std::span<const uint8_t> gray, int width, int height,
     const int rows = 1 + (height - 1) / tile_size;
     if (std::min(cols, rows) < 8 || std::max(cols, rows) < 12) return false;
 
-    std::vector<PaperTile> tiles(static_cast<std::size_t>(cols) * rows);
-    for (int y = 0; y < rows; ++y)
-        for (int x = 0; x < cols; ++x)
-            tiles[static_cast<std::size_t>(y) * cols + x] =
-                read_tile(gray, width, height, stride, x * tile_size, y * tile_size);
-
+    PaperTiles tiles(gray, width, height, stride, cols, rows);
     bool found = false;
     for (const bool vertical : {false, true}) {
         for (const bool far : {false, true}) {

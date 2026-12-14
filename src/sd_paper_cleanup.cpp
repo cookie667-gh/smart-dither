@@ -5,6 +5,7 @@
 #include <array>
 #include <bitset>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <set>
@@ -445,6 +446,9 @@ void compare_streaks(std::span<const uint8_t> gray, const View& view, int left,
     }
     if (area < 150 || !plausible_streaks(aligned.pixels, support, area)) return;
 
+    // Most pages produce no plausible matches. Defer the full-page mask
+    // until this direction has something to record, including vetoes.
+    if (marks.empty()) marks.resize(gray.size());
     auto halo_support = dilate(support, 5);
     for (int i = 0; i < patch_area; ++i)
         halo_support[i] = halo_support[i] && !support[i] && similar_tone[i];
@@ -593,14 +597,22 @@ struct Pitch {
 };
 
 std::vector<Pitch> printer_pitches(const Mask& marks, int width, int height) {
+    // Accumulate both directions while the row is hot in cache.
+    std::vector<int> rows(height), columns(width);
+    for (int y = 0; y < height; ++y) {
+        const auto* row = marks.data() + static_cast<std::size_t>(y) * width;
+        int sum = 0;
+        for (int x = 0; x < width; ++x) {
+            const int hit = (row[x] & roller) != 0;
+            sum += hit;
+            columns[x] += hit;
+        }
+        rows[y] = sum;
+    }
+
     std::vector<Pitch> pitches;
     for (bool horizontal : {false, true}) {
-        const View view{width, height, horizontal};
-        std::vector<int> counts(view.rows());
-        for (int y = 0; y < view.rows(); ++y)
-            for (int x = 0; x < view.cols(); ++x)
-                counts[y] += (marks[view.at(y, x)] & roller) != 0;
-
+        const auto& counts = horizontal ? columns : rows;
         std::vector<double> centers;
         for (auto run : row_runs(counts, 5, 12, 8, 54))
             centers.push_back((run.first + run.end - 1) / 2.0);
@@ -876,13 +888,15 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
     Mask marks(pixels);
     int periodic_marks = 0;
     if (std::max(width, height) > 3 * min_pitch) {
-        Mask forward(pixels), backward(pixels);
+        Mask forward, backward;
         for (bool transpose : {false, true}) {
-            if (transpose) {
-                std::fill(forward.begin(), forward.end(), 0);
-                std::fill(backward.begin(), backward.end(), 0);
-            }
+            forward.clear();
+            backward.clear();
             scan_streaks(gray, width, height, transpose, forward, backward);
+            if (forward.empty() && backward.empty()) continue;
+            // A one-sided match can still veto a different detector.
+            forward.resize(pixels);
+            backward.resize(pixels);
             for (std::size_t i = 0; i < pixels; ++i) {
                 const int confirmed = (forward[i] & backward[i]) & (roller | halo);
                 marks[i] |= confirmed;
@@ -902,14 +916,24 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
     for (int y = 0; y < height; ++y) {
         const auto source_row = static_cast<std::size_t>(y) * width;
         const auto output_row = static_cast<std::size_t>(y) * row_bytes;
-        for (int x = 0; x < width; ++x) {
-            const auto flag = marks[source_row + x];
-            if (!(flag & (roller | halo | toner | background)) || (flag & protect)) continue;
+        for (std::size_t x = 0; x < static_cast<std::size_t>(width); x += 8) {
             auto& byte = packed[output_row + x / 8];
-            const auto bit = static_cast<uint8_t>(0x80u >> (x & 7));
-            if (!(byte & bit)) {
-                byte |= bit;
-                ++cleared;
+            if (byte == 0xff) continue;
+            const auto count = std::min<std::size_t>(8, width - x);
+            const auto* flags = marks.data() + source_row + x;
+            if (count == 8) {
+                uint64_t group;
+                std::memcpy(&group, flags, sizeof(group));
+                if (!group) continue;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!(flags[i] & (roller | halo | toner | background)) || (flags[i] & protect))
+                    continue;
+                const auto bit = static_cast<uint8_t>(0x80u >> i);
+                if (!(byte & bit)) {
+                    byte |= bit;
+                    ++cleared;
+                }
             }
         }
     }
