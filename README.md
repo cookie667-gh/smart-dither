@@ -16,6 +16,7 @@
 | **Standalone C++20 CLI** | Single ~720 KB binary (`smart-dither.exe` / `smart-dither`), zero Python or VC++ Redistributable required (`/MT` + `std::thread`) |
 | **Structure-Aware Default** | Fast 1-pass Sign-Lap-SF4 diffusion with isotropic edge preservation and anti-clumping |
 | **High-Quality (`--hq`)** | 2-pass Constrained Direct Binary Search (DBS) with lossless row-skipping on text/white space |
+| **Gray Backgrounds Behind Text** | The text mask keeps strokes sharp. Where it would erase a dither dot, a local grayscale check can retain the dot on shaded backgrounds. With `--hq`, retained dots are applied after refinement. |
 | **1-Bit Fast-Path** | Automatically detects pre-binarized scans and bypasses RLSA/dithering (0-bit diff, ~10× speedup) |
 | **Broad Input Support** | PNG, JPEG, BMP, **Single- & Multi-Page TIFF** (Raw, PackBits, LZW, Deflate), and **direct folder input** with natural sorting |
 | **Direct Export Formats** | True 1-bit PNG (with `pHYs` DPI), Single/Multi-Page `.jb2`, and Multi-Page `.pdf` (via optional `jbig2_wic.dll` / `libjbig2.so` from [jbig2-tools](https://github.com/cookie667-gh/jbig2-tools)) |

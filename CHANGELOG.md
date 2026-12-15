@@ -6,6 +6,9 @@
 ### Changed
 - Report elapsed time, new output size, and new and reused page counts after successful CLI runs. With `--profile`, show filenames, skip and reuse reasons and separate timings for dithering and paper cleanup.
 
+### Fixed
+- Preserve dithering up to text on confirmed gray backgrounds, reducing white cutouts around text in shaded tables. Folder runs create a fresh output when only PNGs from the previous renderer are available.
+
 ## [0.8.4] - 2026-12-13
 
 ### Fixed

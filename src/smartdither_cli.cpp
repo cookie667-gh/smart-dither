@@ -346,7 +346,7 @@ static std::string png_processing_settings(const Options& opt) {
     };
     // Version the rendering key so past output can be distinguished if the
     // renderer changes in a way that affects PNG pixels.
-    constexpr int renderer_version = 1;
+    constexpr int renderer_version = 2;
     std::string settings = std::to_string(renderer_version);
     for (const auto value : values) settings += ':' + std::to_string(value);
     if (opt.clean_paper) settings += ":paper2";

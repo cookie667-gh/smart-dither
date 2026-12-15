@@ -1205,12 +1205,43 @@ static void run_constrained_dbs_c(
     free(row_active); free(row_need_ce); free(row_need_ce7); free(row_need_e0);
 }
 
+// A text mask also covers the margins around glyphs. Reuse an existing
+// dither dot there only when the source has evidence of a gray background.
+static inline bool keep_gray_background_dot(const uint8_t* row, const uint8_t* prev,
+                                            const uint8_t* next, int x, int width) {
+    const int gray = row[x];
+    if (gray < 180 || gray >= 245) return false;
+
+    const int left = std::max(0, x - 1);
+    const int right = std::min(width - 1, x + 1);
+    const int darkest = std::min({prev[left], prev[x], prev[right], row[left],
+                                  row[right], next[left], next[x], next[right]});
+    if (gray - darkest <= 28) return true;
+    if (gray - darkest > 95) return false;
+
+    // Require a continuous light-gray area before letting dots approach a
+    // stroke more closely. Plain paper beside an antialiased edge vetoes it.
+    const int start = std::max(0, x - 20);
+    const int end = std::min(width, x + 21);
+    const int count = 3 * (end - start);
+    int gray_count = 0;
+    int near_white_count = 0;
+    for (const uint8_t* scanline : {prev, row, next}) {
+        for (int i = start; i < end; ++i) {
+            const int sample = scanline[i];
+            gray_count += sample >= 180 && sample < 245;
+            near_white_count += sample >= 250;
+        }
+    }
+    return gray_count * 100 >= 52 * count && near_white_count * 100 <= 4 * count;
+}
+
 static inline void process_row_mode(
     int mode, int width, int y, int height, int write_out,
     const uint8_t* img_row, const uint8_t* row_ym1, const uint8_t* row_yp1,
     const uint8_t* tm_row, int tm_w,
     const float* dither_val_lut,
-    float* c_row, float* n_row, uint8_t* packed_row,
+    float* c_row, float* n_row, uint8_t* packed_row, uint8_t* deferred_dots,
     int64_t text_A, int64_t text_B, int64_t text_C
 ) {
     uint8_t byte_acc = 0;
@@ -1236,6 +1267,10 @@ static inline void process_row_mode(
                     is_white = ((int64_t)raw_u8 * (text_A - 12 * text_B) >= text_C);
                 } else {
                     is_white = ((int64_t)raw_u8 * text_A - sum_nb * text_B >= text_C);
+                }
+                if (is_white && !(dither_val_lut[raw_u8] >= b_row[x & 3]) &&
+                    keep_gray_background_dot(img_row, row_ym1, row_yp1, x, width)) {
+                    is_white = 0;
                 }
             } else {
                 is_white = (dither_val_lut[raw_u8] >= b_row[x & 3]);
@@ -1330,6 +1365,14 @@ static inline void process_row_mode(
                 } else {
                     is_white = ((int64_t)raw_u8 * text_A - sum_nb * text_B >= text_C);
                 }
+                if (is_white && new_val <= 0.5f &&
+                    keep_gray_background_dot(img_row, row_ym1, row_yp1, x, width)) {
+                    if (deferred_dots) {
+                        deferred_dots[x >> 3] |= static_cast<uint8_t>(0x80u >> (x & 7));
+                    } else {
+                        is_white = 0;
+                    }
+                }
             } else {
                 is_white = (new_val > 0.5f);
             }
@@ -1355,6 +1398,13 @@ extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* 
     std::call_once(_sd_lut_once, []() { init_luts(); });
 
     const int row_bytes = (width + 7) >> 3;
+    const bool refine_dots = hq_dbs && mode != 5 && width > 16 && height > 16;
+    const size_t packed_size = static_cast<size_t>(row_bytes) * height;
+    std::unique_ptr<uint8_t, decltype(&free)> deferred_dots(nullptr, &free);
+    if (refine_dots) {
+        deferred_dots.reset(static_cast<uint8_t*>(calloc(packed_size, 1)));
+        if (!deferred_dots) return -1;
+    }
 
     float dither_val_lut[256];
     for (int i = 0; i < 256; i++) {
@@ -1402,6 +1452,7 @@ extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* 
             const uint8_t* row_yp1 = img_u8 + (size_t)((y + 1 < height) ? (y + 1) : (height - 1)) * width;
             uint8_t* packed_row    = out_packed + (size_t)y * row_bytes;
             int write_out          = (y >= y_start);
+            uint8_t* deferred_row  = deferred_dots ? deferred_dots.get() + (size_t)y * row_bytes : nullptr;
 
             int yh = y >> 1;
             if (yh >= tm_h) yh = tm_h - 1;
@@ -1411,16 +1462,16 @@ extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* 
 
             switch (mode) {
                 case 0:
-                    process_row_mode(0, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    process_row_mode(0, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, deferred_row, text_A, text_B, text_C);
                     break;
                 case 1:
-                    process_row_mode(1, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    process_row_mode(1, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, deferred_row, text_A, text_B, text_C);
                     break;
                 case 5:
-                    process_row_mode(5, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    process_row_mode(5, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, deferred_row, text_A, text_B, text_C);
                     break;
                 default:
-                    process_row_mode(4, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, text_A, text_B, text_C);
+                    process_row_mode(4, width, y, height, write_out, img_row, row_ym1, row_yp1, tm_row, tm_w, dither_val_lut, c_row, n_row, packed_row, deferred_row, text_A, text_B, text_C);
                     break;
             }
 
@@ -1440,8 +1491,13 @@ extern "C" SD_API int sd_process_pipeline(const uint8_t* img_u8, const uint8_t* 
         return -1;
     }
 
-    if (hq_dbs && mode != 5 && width > 16 && height > 16) {
+    if (refine_dots) {
         run_constrained_dbs_c(img_u8, tm_half, out_packed, width, height, tm_w, tm_h, dither_val_lut, logical_bands, threads);
+        // Keep the HQ optimizer's input identical so it cannot move dots
+        // or change contours in response to the background correction.
+        for (size_t i = 0; i < packed_size; ++i) {
+            out_packed[i] &= static_cast<uint8_t>(~deferred_dots.get()[i]);
+        }
     }
 
     return 0;
