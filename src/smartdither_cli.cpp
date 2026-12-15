@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -34,6 +35,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -365,6 +367,8 @@ struct PageResult {
     float dpi_y = 300.0f;
     double ms_load = 0.0, ms_deskew = 0.0, ms_layout = 0.0, ms_binary = 0.0;
     double ms_prep = 0.0, ms_rlsa = 0.0, ms_dither = 0.0, ms_paper = 0.0;
+    std::optional<double> ms_paper_analysis;
+    double ms_paper_wait = 0.0;
     std::size_t paper_removed = 0;
     const char* paper_skip_reason = nullptr;
     bool binary_fast_path = false;
@@ -384,6 +388,9 @@ static void print_page_profile(const PageTask& task, const PageResult& page, con
               << "    Tonwerte " << page.ms_prep << " ms | RLSA " << page.ms_rlsa
               << (opt.hq_dbs ? " ms | Dithering+HQ " : " ms | Dithering ") << page.ms_dither << " ms";
     if (opt.clean_paper) std::cout << " | Papierbereinigung " << page.ms_paper << " ms";
+    if (page.ms_paper_analysis)
+        std::cout << " | Papieranalyse " << *page.ms_paper_analysis << " ms | Papierwartezeit "
+                  << page.ms_paper_wait << " ms";
     if (output_ms) std::cout << " | Kodieren/Schreiben " << *output_ms << " ms";
     std::cout << "\n";
     if (page.paper_skip_reason)
@@ -518,12 +525,36 @@ static PageResult dither_gray_page(
     }
     auto t_rlsa = Clock::now();
 
+    // RLSA has released its scratch data. Keep HQ's large refinement
+    // buffers separate and leave at least two workers for dithering.
+    const bool overlap_paper = opt.clean_paper && !resampled && paper_at_dpi &&
+                               !opt.hq_dbs && max_bands > 2;
+    double analysis_ms = 0.0;
+    std::future<std::vector<uint8_t>> paper_task;
+    if (overlap_paper) {
+        try {
+            paper_task = std::async(std::launch::async, [&gray, w, h, paper_area, &analysis_ms] {
+                const auto start = Clock::now();
+                auto marks = sd::analyze_paper(gray, w, h, paper_area);
+                analysis_ms = ms_since(start, Clock::now());
+                return marks;
+            });
+        } catch (const std::system_error&) {
+            // Use the ordinary cleanup if an analysis worker cannot start.
+        }
+    }
+
+    // Reserve one worker while analysis runs. The core keeps logical
+    // diffusion bands independent of the worker limit.
+    const bool analysis_running = paper_task.valid() &&
+        paper_task.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    const int dither_workers = max_bands - static_cast<int>(analysis_running);
     if (sd_process_pipeline(
         gray.data(), tm_half.data(), res.packed.data(),
         w, h, tm_w, tm_h, opt.mode,
         p_white_inv, p_low_text, inv_span_text,
         opt.gamma, opt.sharpen,
-        0, opt.hq_dbs ? 1 : 0, max_bands
+        0, opt.hq_dbs ? 1 : 0, dither_workers
     ) != 0) {
         res.err = "Dithering-Pipeline fehlgeschlagen.";
         return res;
@@ -537,8 +568,18 @@ static PageResult dither_gray_page(
             res.paper_skip_reason = "Eingabe-DPI ausserhalb 300 +/- 2";
         } else {
             try {
-                res.paper_removed = sd::clean_paper(gray, res.packed, w, h, paper_area);
-                res.ms_paper = ms_since(t_dither, Clock::now());
+                if (paper_task.valid()) {
+                    const auto marks = paper_task.get();
+                    const auto apply_start = Clock::now();
+                    res.paper_removed = sd::apply_paper(marks, res.packed, w, h);
+                    res.ms_paper_analysis = analysis_ms;
+                    res.ms_paper_wait = ms_since(t_dither, apply_start);
+                    // Report the duration of both stages without double-counting the wait.
+                    res.ms_paper = analysis_ms + ms_since(apply_start, Clock::now());
+                } else {
+                    res.paper_removed = sd::clean_paper(gray, res.packed, w, h, paper_area);
+                    res.ms_paper = ms_since(t_dither, Clock::now());
+                }
             } catch (const std::bad_alloc&) {
                 res.err = "Papierbereinigung fehlgeschlagen (Speicherfehler).";
                 return res;

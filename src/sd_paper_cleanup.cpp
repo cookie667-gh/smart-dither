@@ -946,17 +946,15 @@ void mark_toner(Mask& marks, std::span<const uint8_t> gray, int width, int heigh
 
 } // namespace
 
-std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed,
-                        int width, int height, PaperArea area) {
+std::vector<uint8_t> analyze_paper(std::span<const uint8_t> gray, int width, int height,
+                                   PaperArea area) {
     if (width <= 0 || height <= 0 || area.x < 0 || area.y < 0 ||
         area.width <= 0 || area.height <= 0 || area.width > width - area.x ||
         area.height > height - area.y)
-        return 0;
+        return {};
     const auto pixels = static_cast<std::size_t>(width) * height;
-    const auto row_bytes = (static_cast<std::size_t>(width) + 7) / 8;
-    if (pixels > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-        gray.size() != pixels || packed.size() < row_bytes * height)
-        return 0;
+    if (pixels > static_cast<std::size_t>(std::numeric_limits<int>::max()) || gray.size() != pixels)
+        return {};
 
     Mask marks(pixels);
     int periodic_marks = 0;
@@ -982,7 +980,16 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
     const auto offset = static_cast<std::size_t>(area.y) * width + area.x;
     const bool found_background = mark_paper_background(gray.subspan(offset), area.width, area.height,
                                                         width, std::span(marks).subspan(offset), background);
-    if (!periodic_marks && !found_background) return 0;
+    if (!periodic_marks && !found_background) return {};
+    return marks;
+}
+
+std::size_t apply_paper(std::span<const uint8_t> marks, std::span<uint8_t> packed,
+                        int width, int height) {
+    if (width <= 0 || height <= 0 || marks.size() != static_cast<std::size_t>(width) * height)
+        return 0;
+    const auto row_bytes = (static_cast<std::size_t>(width) + 7) / 8;
+    if (packed.size() < row_bytes * height) return 0;
 
     // Apply the content veto after all detectors have marked their candidates.
     std::size_t cleared = 0;
@@ -1011,6 +1018,14 @@ std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed
         }
     }
     return cleared;
+}
+
+std::size_t clean_paper(std::span<const uint8_t> gray, std::span<uint8_t> packed,
+                        int width, int height, PaperArea area) {
+    if (width <= 0 || height <= 0 ||
+        packed.size() < (static_cast<std::size_t>(width) + 7) / 8 * height)
+        return 0;
+    return apply_paper(analyze_paper(gray, width, height, area), packed, width, height);
 }
 
 } // namespace sd
